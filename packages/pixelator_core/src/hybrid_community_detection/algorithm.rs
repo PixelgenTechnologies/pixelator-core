@@ -10,7 +10,7 @@ use crate::leiden::quality::QualityMetrics;
 use crate::leiden::weighted_partitioned_graph::{
     AggregateOptions, PartitionedGraphStatistics, WeightedPartitionedGraph,
 };
-use log::debug;
+use log::{debug, error};
 
 /// Runs a hybrid community-detection pipeline: Fast Label Propagation (FLP) on the input graph,
 /// aggregation into a [`WeightedPartitionedGraph`], then optionally Leiden refinement
@@ -35,6 +35,11 @@ use log::debug;
 ///   instead (each partition becomes a single node).
 /// * `multiplet_recovery` — If true, run [`leiden`] on the aggregated graph. If false, skip
 ///   Leiden; `post_leiden_statistics` then reflects the aggregated state without a Leiden pass.
+///
+/// `randomness` must be finite when `refine_partitions` or `multiplet_recovery` is true. If it
+/// is not, the steps that use it leave the partitioning unchanged and log an error; callers
+/// that must report this should check it first with
+/// [`ensure_finite`](crate::leiden::error::ensure_finite).
 ///
 /// # Returns
 ///
@@ -81,16 +86,18 @@ pub fn hybrid_community_detection(
 
     let mut wp_graph =
         WeightedPartitionedGraph::new(graph, partition, quality_function, None, seed);
-    wp_graph.aggregate(if refine_partitions {
+    if let Err(err) = wp_graph.aggregate(if refine_partitions {
         AggregateOptions::OnlyWellConnected(randomness)
     } else {
         AggregateOptions::All
-    });
+    }) {
+        error!("Aggregation skipped, partitions are left as found by FLP: {err}");
+    }
 
     let post_flp_statistics = wp_graph.get_statistics();
 
-    if multiplet_recovery {
-        leiden(&mut wp_graph, randomness, max_iteration, None);
+    if multiplet_recovery && let Err(err) = leiden(&mut wp_graph, randomness, max_iteration, None) {
+        error!("Multiplet recovery skipped, partitions are left as before Leiden: {err}");
     }
     let post_leiden_statistics = wp_graph.get_statistics();
 

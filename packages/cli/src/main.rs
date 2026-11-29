@@ -190,7 +190,7 @@ fn run_leiden(
     let mut wp_graph =
         WeightedPartitionedGraph::new(graph, node_partition, quality_function, None, seed);
 
-    leiden(&mut wp_graph, randomness, max_iterations, None);
+    leiden(&mut wp_graph, randomness, max_iterations, None)?;
     debug!(
         "{} partitions found",
         wp_graph.get_partitioning().num_partitions()

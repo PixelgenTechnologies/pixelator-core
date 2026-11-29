@@ -3,18 +3,27 @@ use log::debug;
 use crate::common::cancellation::checkpoint;
 use crate::common::node_partitioning::NodePartitioning;
 use crate::common::utils::NodeQueue;
+use crate::leiden::error::{LeidenError, ensure_finite};
 use crate::leiden::quality::QualityMetrics;
 use crate::leiden::weighted_partitioned_graph::{
     AggregateOptions, PartitionedGraphStatistics, WeightedPartitionedGraph,
 };
 use std::cmp::min;
 
+/// Runs the Leiden algorithm on `wp_graph`.
+///
+/// Fails without moving any node when `randomness` or a relative merge threshold is not finite.
 pub fn leiden<Q: QualityMetrics>(
     wp_graph: &mut WeightedPartitionedGraph<Q>,
     randomness: f64,
     max_iteration: Option<usize>,
     threshold_options: Option<ThresholdOptions>,
-) -> PartitionedGraphStatistics {
+) -> Result<PartitionedGraphStatistics, LeidenError> {
+    ensure_finite("randomness", randomness)?;
+    if let Some(ThresholdOptions::Relative(threshold)) = threshold_options {
+        ensure_finite("merge_edge_threshold_relative", threshold)?;
+    }
+
     let mut it = 0;
     debug!("Starting Leiden algorithm");
     let converged = loop {
@@ -22,7 +31,7 @@ pub fn leiden<Q: QualityMetrics>(
         if let Some(max_iteration) = max_iteration
             && it >= max_iteration
         {
-            wp_graph.aggregate(AggregateOptions::All);
+            wp_graph.aggregate(AggregateOptions::All)?;
             wp_graph.normalize_partition();
             break false;
         }
@@ -42,7 +51,7 @@ pub fn leiden<Q: QualityMetrics>(
         }
 
         debug!("Aggregating graph (iteration {})", it);
-        wp_graph.aggregate(AggregateOptions::OnlyWellConnected(randomness));
+        wp_graph.aggregate(AggregateOptions::OnlyWellConnected(randomness))?;
         debug!("Normalizing partition (iteration {})", it);
         wp_graph.normalize_partition();
 
@@ -52,13 +61,13 @@ pub fn leiden<Q: QualityMetrics>(
     // Merging is skipped when the algorithm was stopped by `max_iteration`.
     if converged && let Some(threshold_options) = threshold_options {
         debug!("Merging highly connected nodes");
-        merge_highly_connected_nodes(wp_graph, threshold_options);
+        merge_highly_connected_nodes(wp_graph, threshold_options)?;
     }
 
     debug!("Getting statistics");
     let statistics = wp_graph.get_statistics();
     debug!("Leiden algorithm finished");
-    statistics
+    Ok(statistics)
 }
 
 fn move_nodes_fast<Q: QualityMetrics>(wp_graph: &mut WeightedPartitionedGraph<Q>) -> f64 {
@@ -125,7 +134,7 @@ pub enum ThresholdOptions {
 fn merge_highly_connected_nodes<Q: QualityMetrics>(
     wp_graph: &mut WeightedPartitionedGraph<Q>,
     merge_threshold: ThresholdOptions,
-) {
+) -> Result<(), LeidenError> {
     debug_assert_eq!(
         wp_graph.get_partitioning().num_partitions(),
         wp_graph.get_graph().get_num_nodes(),
@@ -145,7 +154,7 @@ fn merge_highly_connected_nodes<Q: QualityMetrics>(
     // As many components as nodes means no strong edges: nothing to merge.
     let n_components = component_of.iter().max().map_or(0, |max| max + 1);
     if n_components == component_of.len() {
-        return;
+        return Ok(());
     }
 
     // Each strongly connected component becomes a partition, identified by its component id.
@@ -159,7 +168,7 @@ fn merge_highly_connected_nodes<Q: QualityMetrics>(
         .get_partitioning_mut()
         .rebuild_partition_to_node_map_if_stale();
 
-    wp_graph.aggregate(AggregateOptions::All);
+    wp_graph.aggregate(AggregateOptions::All)
 }
 
 #[cfg(test)]
@@ -183,7 +192,7 @@ mod tests {
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitioning, cpm, None, None);
         let randomness = 1.;
 
-        leiden(&mut wp_graph, randomness, Some(100), None);
+        leiden(&mut wp_graph, randomness, Some(100), None).unwrap();
 
         assert_eq!(wp_graph.get_ancestor_to_partition_map(), vec![0; num_nodes]);
     }
@@ -203,7 +212,7 @@ mod tests {
         let randomness = 1.;
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitioning, cpm, None, None);
 
-        leiden(&mut wp_graph, randomness, None, None);
+        leiden(&mut wp_graph, randomness, None, None).unwrap();
         let result_partition_map = wp_graph.get_ancestor_to_partition_map();
 
         assert_eq!(result_partition_map[0], result_partition_map[1]);
@@ -222,7 +231,7 @@ mod tests {
         let randomness = 1.;
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitioning, cpm, None, None);
 
-        leiden(&mut wp_graph, randomness, None, None);
+        leiden(&mut wp_graph, randomness, None, None).unwrap();
 
         let result_partition_map = wp_graph.get_ancestor_to_partition_map();
 
@@ -248,7 +257,7 @@ mod tests {
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitioning, quality, None, None);
         let randomness = 1.;
 
-        leiden(&mut wp_graph, randomness, Some(100), None);
+        leiden(&mut wp_graph, randomness, Some(100), None).unwrap();
 
         assert_eq!(wp_graph.get_ancestor_to_partition_map(), vec![0; num_nodes]);
     }
@@ -267,7 +276,7 @@ mod tests {
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitioning, quality, None, None);
         let randomness = 1.;
 
-        leiden(&mut wp_graph, randomness, None, None);
+        leiden(&mut wp_graph, randomness, None, None).unwrap();
         let result_partition_map = wp_graph.get_ancestor_to_partition_map();
 
         assert_eq!(result_partition_map[0], result_partition_map[1]);
@@ -288,7 +297,7 @@ mod tests {
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitioning, quality, None, None);
         let randomness = 1.;
 
-        leiden(&mut wp_graph, randomness, None, None);
+        leiden(&mut wp_graph, randomness, None, None).unwrap();
         let result_partition_map = wp_graph.get_ancestor_to_partition_map();
 
         assert_eq!(result_partition_map.len(), num_nodes);
@@ -316,7 +325,7 @@ mod tests {
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitioning, quality, None, None);
         let randomness = 1.;
 
-        leiden(&mut wp_graph, randomness, None, None);
+        leiden(&mut wp_graph, randomness, None, None).unwrap();
         let result_partition_map = wp_graph.get_partitioning().get_node_to_partition_map();
 
         assert_ne!(result_partition_map[0], result_partition_map[1]);
@@ -347,7 +356,8 @@ mod tests {
             1.0,
             None,
             Some(ThresholdOptions::Absolute(10)),
-        );
+        )
+        .unwrap();
 
         assert_eq!(wp_graph.get_graph().get_num_nodes(), 2);
         assert_eq!(wp_graph.get_graph().get_edge_weight(0, 1), Some(10));
@@ -362,7 +372,8 @@ mod tests {
             1.0,
             None,
             Some(ThresholdOptions::Relative(5.0)),
-        );
+        )
+        .unwrap();
 
         assert_eq!(wp_graph.get_graph().get_num_nodes(), 2);
         assert_eq!(wp_graph.get_graph().get_edge_weight(0, 1), Some(10));
@@ -376,7 +387,7 @@ mod tests {
             .get_node_to_partition_map()
             .to_vec();
 
-        merge_highly_connected_nodes(&mut wp_graph, ThresholdOptions::Absolute(100));
+        merge_highly_connected_nodes(&mut wp_graph, ThresholdOptions::Absolute(100)).unwrap();
 
         assert_eq!(wp_graph.get_graph().get_num_nodes(), 3);
         assert_eq!(
@@ -394,7 +405,8 @@ mod tests {
             1.0,
             Some(0),
             Some(ThresholdOptions::Absolute(10)),
-        );
+        )
+        .unwrap();
 
         assert_eq!(wp_graph.get_graph().get_num_nodes(), 3);
     }
@@ -433,7 +445,7 @@ mod tests {
         let quality = Modularity::new(0.5, graph.get_total_edge_weight());
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitioning, quality, None, None);
 
-        merge_highly_connected_nodes(&mut wp_graph, ThresholdOptions::Absolute(10));
+        merge_highly_connected_nodes(&mut wp_graph, ThresholdOptions::Absolute(10)).unwrap();
 
         assert_eq!(wp_graph.get_graph().get_num_nodes(), 2);
 
@@ -456,7 +468,7 @@ mod tests {
         let quality = Modularity::new(0.5, graph.get_total_edge_weight());
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitioning, quality, None, None);
 
-        merge_highly_connected_nodes(&mut wp_graph, ThresholdOptions::Absolute(10));
+        merge_highly_connected_nodes(&mut wp_graph, ThresholdOptions::Absolute(10)).unwrap();
 
         let ancestors = wp_graph.get_ancestor_to_partition_map();
         assert_eq!(ancestors[0], ancestors[2]);
@@ -478,7 +490,7 @@ mod tests {
         let quality = Modularity::new(0.5, graph.get_total_edge_weight());
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitioning, quality, None, None);
 
-        merge_highly_connected_nodes(&mut wp_graph, ThresholdOptions::Relative(5.));
+        merge_highly_connected_nodes(&mut wp_graph, ThresholdOptions::Relative(5.)).unwrap();
 
         assert_eq!(wp_graph.get_graph().get_num_nodes(), 2);
         assert_eq!(wp_graph.get_graph().get_total_edge_weight(), 25);
@@ -498,7 +510,7 @@ mod tests {
             WeightedPartitionedGraph::new(graph.clone(), partitioning, quality, None, None);
         let randomness = 1.;
 
-        leiden(&mut wp_graph, randomness, None, None);
+        leiden(&mut wp_graph, randomness, None, None).unwrap();
         let result_partition = LeidenNodePartitioning::initialize_from_partitions(
             wp_graph.get_ancestor_to_partition_map(),
         );
@@ -529,7 +541,7 @@ mod tests {
             WeightedPartitionedGraph::new(graph.clone(), partitioning, quality, None, None);
         let randomness = 1.;
 
-        leiden(&mut wp_graph, randomness, None, None);
+        leiden(&mut wp_graph, randomness, None, None).unwrap();
         let result_partition = LeidenNodePartitioning::initialize_from_partitions(
             wp_graph.get_ancestor_to_partition_map(),
         );

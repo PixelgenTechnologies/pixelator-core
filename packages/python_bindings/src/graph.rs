@@ -19,6 +19,7 @@ use pixelator_core::fast_label_propagation::strategies::{
 };
 use pixelator_core::hybrid_community_detection::algorithm::hybrid_community_detection;
 use pixelator_core::leiden::algorithm::{leiden, ThresholdOptions};
+use pixelator_core::leiden::error::ensure_finite;
 use pixelator_core::leiden::quality::modularity::Modularity;
 use pixelator_core::leiden::weighted_partitioned_graph::WeightedPartitionedGraph;
 
@@ -71,6 +72,12 @@ fn detach_io<T: Send>(
             Err(panic) => std::panic::resume_unwind(panic),
         }
     })
+}
+
+/// Raises `ValueError` when a float argument is NaN or infinite.
+fn ensure_finite_arg(name: &'static str, value: f64) -> PyResult<()> {
+    ensure_finite(name, value)
+        .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
 }
 
 ///
@@ -196,6 +203,9 @@ pub fn run_hybrid_community_detection(
     PyGraphProperties,
     PyGraphProperties,
 )> {
+    ensure_finite_arg("resolution", resolution)?;
+    ensure_finite_arg("randomness", randomness)?;
+
     detach_io(py, || {
         let (umi_mapping, graph) =
             create_graph_and_umi_mapping_from_parquet_file::<u8>(parquet_file);
@@ -365,6 +375,12 @@ pub fn run_leiden(
     merge_edge_threshold: Option<usize>,
     merge_edge_threshold_relative: Option<f64>,
 ) -> PyResult<(usize, f64)> {
+    ensure_finite_arg("resolution", resolution)?;
+    ensure_finite_arg("randomness", randomness)?;
+    if let Some(threshold) = merge_edge_threshold_relative {
+        ensure_finite_arg("merge_edge_threshold_relative", threshold)?;
+    }
+
     let merge_threshold = match (merge_edge_threshold, merge_edge_threshold_relative) {
         (Some(_), Some(_)) => {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -391,7 +407,7 @@ pub fn run_leiden(
         let mut wp_graph =
             WeightedPartitionedGraph::new(graph, partition, quality_function, None, seed);
 
-        leiden(&mut wp_graph, randomness, max_iteration, merge_threshold);
+        leiden(&mut wp_graph, randomness, max_iteration, merge_threshold)?;
 
         let node_partition = FastNodePartitioning::initialize_from_partitions(
             wp_graph.get_ancestor_to_partition_map(),

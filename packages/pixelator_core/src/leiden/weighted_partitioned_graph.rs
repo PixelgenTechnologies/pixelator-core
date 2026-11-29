@@ -2,13 +2,14 @@ use crate::common::constants::MIN_PNA_COMPONENT_SIZE;
 use crate::common::graph::{Graph, GraphProperties};
 use crate::common::node_partitioning::{LeidenNodePartitioning, NodePartitioning};
 use crate::common::types::{Edge, NodeIdx, PartitionId};
+use crate::leiden::error::{LeidenError, ensure_finite};
 use crate::leiden::quality::QualityMetrics;
 use is_close::is_close;
 use itertools::{Itertools, izip};
 use rand::Rng;
 use rand::SeedableRng;
 use rand::distr::Distribution;
-use rand::distr::weighted::WeightedIndex;
+use rand::distr::weighted::{self, WeightedIndex};
 use rand::rngs::SmallRng;
 use rand::seq::SliceRandom;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -349,11 +350,15 @@ impl<Q: QualityMetrics> WeightedPartitionedGraph<Q> {
     ///
     /// If `aggregate_opts` is `AggregateOptions::OnlyWellConnected`, partitions will be refined
     /// so that only well connected nodes are aggregated
-    pub fn aggregate(&mut self, aggregate_opts: AggregateOptions) {
+    ///
+    /// Fails, leaving the graph and its partitioning unchanged, when the randomness of
+    /// `AggregateOptions::OnlyWellConnected` is not finite or refinement cannot sample a move.
+    pub fn aggregate(&mut self, aggregate_opts: AggregateOptions) -> Result<(), LeidenError> {
         let (super_partitions, super_partition_weights) = match aggregate_opts {
             AggregateOptions::OnlyWellConnected(randomness) => {
+                ensure_finite("randomness", randomness)?;
                 let (super_partitions, super_partition_weights) =
-                    self.refine_partitions(randomness);
+                    self.refine_partitions(randomness)?;
                 (Some(super_partitions), Some(super_partition_weights))
             }
             AggregateOptions::All => (None, None),
@@ -395,14 +400,19 @@ impl<Q: QualityMetrics> WeightedPartitionedGraph<Q> {
         if let Some(super_partition_weights) = super_partition_weights {
             self.partition_weights = super_partition_weights;
         }
+        Ok(())
     }
 
     /// Refine current partitions to separate poorly connected nodes and clusters into different
     /// communities.
     ///
     /// The unrefined partitioning becomes super partitioning and is returned by this function,
-    /// together with the weights of the super partitions.
-    fn refine_partitions(&mut self, randomness: f64) -> (LeidenNodePartitioning, PartitionWeights) {
+    /// together with the weights of the super partitions. On failure, the unrefined partitioning
+    /// and its weights are restored.
+    fn refine_partitions(
+        &mut self,
+        randomness: f64,
+    ) -> Result<(LeidenNodePartitioning, PartitionWeights), LeidenError> {
         // Reset current partitions and weights to singlet partitions
         let mut super_partitions =
             LeidenNodePartitioning::initialize_with_singlet_partitions(self.graph.get_num_nodes());
@@ -414,11 +424,19 @@ impl<Q: QualityMetrics> WeightedPartitionedGraph<Q> {
         mem::swap(&mut self.partition_weights, &mut super_partition_weights);
 
         // Group well connected nodes belonging to the same super partition
-        for (id, nodes) in super_partitions.get_partition_to_node_map_ref().iter() {
-            self.merge_node_subset(nodes, super_partition_weights.get(*id), randomness);
+        let merged = super_partitions
+            .get_partition_to_node_map_ref()
+            .iter()
+            .try_for_each(|(id, nodes)| {
+                self.merge_node_subset(nodes, super_partition_weights.get(*id), randomness)
+            });
+        if let Err(err) = merged {
+            self.partitions = super_partitions;
+            self.partition_weights = super_partition_weights;
+            return Err(err);
         }
 
-        (super_partitions, super_partition_weights)
+        Ok((super_partitions, super_partition_weights))
     }
 
     /// Build new graph, aggregating nodes belonging to the same partitions into nodes
@@ -519,7 +537,7 @@ impl<Q: QualityMetrics> WeightedPartitionedGraph<Q> {
         node_subset: &HashSet<NodeIdx>,
         node_subset_size: usize,
         randomness: f64,
-    ) {
+    ) -> Result<(), LeidenError> {
         // First consider only nodes that are well connected within the subset
         let mut well_connected_nodes = node_subset
             .iter()
@@ -591,10 +609,11 @@ impl<Q: QualityMetrics> WeightedPartitionedGraph<Q> {
                     &community_deltas,
                     randomness,
                     &mut self.rng,
-                );
+                )?;
                 self.update_partition_slow(*node, partition_idx);
             }
         }
+        Ok(())
     }
 
     /// Select the community that gives the best quality increase for the given node.
@@ -856,19 +875,37 @@ impl<Q: QualityMetrics> WeightedPartitionedGraph<Q> {
     }
 }
 
+/// Pick a community with a probability proportional to its (positive) score raised to the power
+/// of `randomness`.
+///
+/// Scores are divided by the largest score (the smallest one when `randomness` is negative)
+/// before being raised to `randomness`. For a finite `randomness` every weight then lies in
+/// `[0, 1]` and the reference community weighs exactly 1, so large exponents can neither
+/// underflow all weights to zero nor overflow one of them to infinity.
 fn pick_random_community_from_weighted_options<R: Rng>(
     community_options: &[(PartitionId, f64)],
     randomness: f64,
     rng: &mut R,
-) -> PartitionId {
-    let total_weights = community_options.iter().map(|(_, w)| *w).sum::<f64>();
+) -> Result<PartitionId, weighted::Error> {
+    let scores = community_options.iter().map(|&(_, score)| score);
+    let reference = if randomness < 0.0 {
+        scores.fold(f64::INFINITY, f64::min)
+    } else {
+        scores.fold(f64::NEG_INFINITY, f64::max)
+    };
     let weights = community_options
         .iter()
-        .map(|(_, w)| (w / total_weights).powf(randomness))
+        .map(|&(_, score)| {
+            if reference.is_infinite() {
+                if score == reference { 1.0 } else { 0.0 }
+            } else {
+                (score / reference).powf(randomness)
+            }
+        })
         .collect::<Vec<f64>>();
-    let dist = WeightedIndex::new(&weights).unwrap();
+    let dist = WeightedIndex::new(&weights)?;
 
-    community_options[dist.sample(rng)].0
+    Ok(community_options[dist.sample(rng)].0)
 }
 
 #[cfg(test)]
@@ -894,7 +931,9 @@ mod tests {
             .map(|&id| wp_graph.get_node_weights()[id])
             .sum::<usize>();
 
-        wp_graph.merge_node_subset(&subset, subset_size, 1.0);
+        wp_graph
+            .merge_node_subset(&subset, subset_size, 1.0)
+            .unwrap();
 
         // Nota bene: The expected result here is based on the current implementation
         // and we should make sure to verify them. For now I just wanted a based-line to
@@ -976,7 +1015,7 @@ mod tests {
         let cpm = ConstantPottsModel { resolution: 0.5 };
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitions, cpm, None, None);
 
-        wp_graph.aggregate(AggregateOptions::All);
+        wp_graph.aggregate(AggregateOptions::All).unwrap();
         let agg_graph = wp_graph.get_graph();
 
         // Should be a 2x2 matrix
@@ -1001,7 +1040,7 @@ mod tests {
         let cpm = ConstantPottsModel { resolution: 0.5 };
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitions, cpm, None, None);
 
-        wp_graph.aggregate(AggregateOptions::All);
+        wp_graph.aggregate(AggregateOptions::All).unwrap();
         let agg_graph = wp_graph.get_graph();
 
         // Should be a 3x3 matrix
@@ -1019,7 +1058,7 @@ mod tests {
         let cpm = ConstantPottsModel { resolution: 0.5 };
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitions, cpm, None, None);
 
-        wp_graph.aggregate(AggregateOptions::All);
+        wp_graph.aggregate(AggregateOptions::All).unwrap();
         let agg_graph = wp_graph.get_graph();
 
         // Should be a 1x1 matrix
@@ -1055,7 +1094,7 @@ mod tests {
             LeidenNodePartitioning::initialize_from_partitions(vec![0, 0, 1, 1, 0, 1, 2]);
         let cpm = ConstantPottsModel { resolution: 0.5 };
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitions, cpm, None, None);
-        wp_graph.aggregate(AggregateOptions::All);
+        wp_graph.aggregate(AggregateOptions::All).unwrap();
         let graph = wp_graph.get_graph();
 
         assert_eq!(graph.get_num_nodes(), 3);
@@ -1085,7 +1124,7 @@ mod tests {
         let cpm = ConstantPottsModel { resolution: 0.5 };
 
         let mut wp_graph = WeightedPartitionedGraph::new(graph, partitions, cpm, None, None);
-        wp_graph.aggregate(AggregateOptions::All);
+        wp_graph.aggregate(AggregateOptions::All).unwrap();
         let agg_graph = wp_graph.get_graph();
 
         // Should be a 2x2 matrix since we have 2 partitions
@@ -1114,7 +1153,7 @@ mod tests {
 
         let mut wp_graph = WeightedPartitionedGraph::new(graph, p_refined, cpm, None, None);
 
-        wp_graph.aggregate(AggregateOptions::All);
+        wp_graph.aggregate(AggregateOptions::All).unwrap();
 
         let total_weight_1 = (0..=8)
             .map(|node| wp_graph.get_node_weights()[node])
@@ -1129,7 +1168,7 @@ mod tests {
             None,
             None,
         );
-        wp_graph.aggregate(AggregateOptions::All);
+        wp_graph.aggregate(AggregateOptions::All).unwrap();
         let total_weight_2 = (0..=2)
             .map(|node| wp_graph.get_node_weights()[node])
             .sum::<usize>();
@@ -1156,7 +1195,7 @@ mod tests {
         let p_refined = LeidenNodePartitioning::initialize_from_partitions(vec![0, 1, 1]);
 
         let mut wp_graph = WeightedPartitionedGraph::new(graph, p_refined, cpm, None, None);
-        wp_graph.aggregate(AggregateOptions::All);
+        wp_graph.aggregate(AggregateOptions::All).unwrap();
 
         let graph = wp_graph.get_graph();
 
@@ -1187,7 +1226,9 @@ mod tests {
             None,
             None,
         );
-        wp_graph.aggregate(AggregateOptions::OnlyWellConnected(0.01));
+        wp_graph
+            .aggregate(AggregateOptions::OnlyWellConnected(0.01))
+            .unwrap();
         assert_eq!(wp_graph.get_graph().get_num_nodes(), 7);
 
         let mut wp_graph = WeightedPartitionedGraph::new(
@@ -1199,7 +1240,9 @@ mod tests {
             None,
             None,
         );
-        wp_graph.aggregate(AggregateOptions::OnlyWellConnected(0.1));
+        wp_graph
+            .aggregate(AggregateOptions::OnlyWellConnected(0.1))
+            .unwrap();
         assert_eq!(wp_graph.get_graph().get_num_nodes(), 4);
     }
 
@@ -1227,7 +1270,9 @@ mod tests {
             None,
             None,
         );
-        wp_graph.aggregate(AggregateOptions::OnlyWellConnected(0.01));
+        wp_graph
+            .aggregate(AggregateOptions::OnlyWellConnected(0.01))
+            .unwrap();
         assert_eq!(wp_graph.get_graph().get_num_nodes(), 7);
 
         let mut wp_graph = WeightedPartitionedGraph::new(
@@ -1239,7 +1284,9 @@ mod tests {
             None,
             None,
         );
-        wp_graph.aggregate(AggregateOptions::OnlyWellConnected(0.1));
+        wp_graph
+            .aggregate(AggregateOptions::OnlyWellConnected(0.1))
+            .unwrap();
         assert_eq!(wp_graph.get_graph().get_num_nodes(), 4);
     }
 
