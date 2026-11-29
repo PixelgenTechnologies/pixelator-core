@@ -1340,4 +1340,24 @@ mod tests {
         assert_eq!(wp_graph.get_partition_weight(1), 3);
         assert_eq!(wp_graph.get_partition_weight(2), 5);
     }
+
+    /// Two positive move scores and a non-finite exponent make every sampling
+    /// weight non-finite. `WeightedIndex::new` returns an error for those
+    /// weights; that error must not be unwrapped.
+    #[test]
+    fn non_finite_randomness_does_not_unwrap_weighted_index() {
+        use rand::rngs::SmallRng;
+
+        let options = [(0_usize, 1.0_f64), (1_usize, 2.0_f64)];
+        for randomness in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut rng = SmallRng::seed_from_u64(1);
+            let sampled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pick_random_community_from_weighted_options(&options, randomness, &mut rng)
+            }));
+            assert!(
+                sampled.is_ok(),
+                "weighted-index construction panicked for randomness {randomness}"
+            );
+        }
+    }
 }

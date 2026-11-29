@@ -248,4 +248,41 @@ mod tests {
             n_nodes
         );
     }
+
+    /// `flp_epochs == 0` skips label propagation, aggregates the edgelist as
+    /// singlets, and then runs Leiden. That is the hybrid multiplet-recovery
+    /// path with a deterministic graph, so a non-finite randomness value reaches
+    /// refinement.
+    #[test]
+    fn hybrid_rejects_non_finite_randomness_before_leiden_moves_nodes() {
+        for randomness in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let graph = get_example_graph::<u8>();
+            let num_nodes = graph.get_num_nodes();
+            let quality = Modularity::new(1.0, graph.get_total_edge_weight());
+
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hybrid_community_detection(
+                    graph,
+                    quality,
+                    randomness,
+                    Some(1),
+                    None,
+                    0,
+                    false,
+                    true,
+                )
+            }));
+
+            assert!(
+                result.is_ok(),
+                "hybrid community detection panicked on randomness {randomness}"
+            );
+            let (partition, _, _) = result.unwrap();
+            assert_eq!(
+                partition.num_partitions(),
+                num_nodes,
+                "hybrid community detection moved nodes before rejecting randomness {randomness}"
+            );
+        }
+    }
 }

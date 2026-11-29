@@ -546,4 +546,65 @@ mod tests {
             result_partition.num_partitions()
         );
     }
+
+    /// Non-finite randomness is caller input. Refinement must not turn it into
+    /// sampling weights and unwrap the weighted-index constructor.
+    #[test]
+    fn leiden_rejects_non_finite_randomness_before_moving_nodes() {
+        for randomness in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let graph = get_example_graph::<usize>();
+            let num_nodes = graph.get_num_nodes();
+            let partitioning =
+                LeidenNodePartitioning::initialize_with_singlet_partitions(num_nodes);
+            let quality = Modularity::new(1.0, graph.get_total_edge_weight());
+            let mut wp_graph =
+                WeightedPartitionedGraph::new(graph, partitioning, quality, None, Some(1));
+
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                leiden(&mut wp_graph, randomness, None, None);
+            }));
+
+            assert!(
+                result.is_ok(),
+                "leiden panicked on randomness {randomness}; non-finite randomness must be rejected"
+            );
+            assert_eq!(
+                wp_graph.get_partitioning().num_partitions(),
+                num_nodes,
+                "leiden moved nodes before rejecting randomness {randomness}"
+            );
+        }
+    }
+
+    #[test]
+    fn leiden_rejects_non_finite_relative_merge_threshold_before_moving_nodes() {
+        for threshold in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let graph = get_example_graph::<usize>();
+            let num_nodes = graph.get_num_nodes();
+            let partitioning =
+                LeidenNodePartitioning::initialize_with_singlet_partitions(num_nodes);
+            let quality = Modularity::new(1.0, graph.get_total_edge_weight());
+            let mut wp_graph =
+                WeightedPartitionedGraph::new(graph, partitioning, quality, None, Some(1));
+
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                leiden(
+                    &mut wp_graph,
+                    0.1,
+                    None,
+                    Some(ThresholdOptions::Relative(threshold)),
+                );
+            }));
+
+            assert!(
+                result.is_ok(),
+                "leiden panicked on relative merge threshold {threshold}"
+            );
+            assert_eq!(
+                wp_graph.get_partitioning().num_partitions(),
+                num_nodes,
+                "leiden moved nodes before rejecting relative merge threshold {threshold}"
+            );
+        }
+    }
 }
