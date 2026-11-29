@@ -17,12 +17,53 @@ use crate::common::node_indexing::UmiToNodeIndexMapping;
 use crate::common::node_partitioning::NodePartitioning;
 use crate::common::types::{EdgeWeight, NodeIdx, UMI, UMIPair};
 
+pub type IoError = Box<dyn std::error::Error + Send + Sync>;
+
+fn footer_row_count(builder: &ParquetRecordBatchReaderBuilder<File>) -> Result<usize, IoError> {
+    let num_rows = builder.metadata().file_metadata().num_rows();
+    usize::try_from(num_rows)
+        .map_err(|_| format!("Parquet footer reports an invalid row count: {num_rows}").into())
+}
+
+fn check_row_count(rows_read: usize, expected_rows: usize) -> Result<(), IoError> {
+    if rows_read != expected_rows {
+        return Err(format!(
+            "Parquet file was only partially read: decoded {rows_read} rows, \
+             but the footer reports {expected_rows}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn umi_column<'a>(
+    batch: &'a RecordBatch,
+    name: &str,
+) -> Result<&'a PrimitiveArray<UInt64Type>, IoError> {
+    let column = batch
+        .column_by_name(name)
+        .ok_or_else(|| format!("Could not find {name} column in data"))?
+        .as_any()
+        .downcast_ref::<PrimitiveArray<UInt64Type>>()
+        .ok_or_else(|| format!("Column {name} is not UInt64"))?;
+    if column.null_count() > 0 {
+        return Err(format!("Column {name} contains null values").into());
+    }
+    Ok(column)
+}
+
 /// An iterator that yields UMI pairs from a parquet file one by one.
 /// These can be mapped to node indices and used to construct a graph.
+///
+/// A batch that fails to decode, or a total number of decoded rows that differs
+/// from the row count in the parquet footer, is yielded as an `Err`, after which
+/// the iterator ends.
 pub struct ParquetUMIPairIter {
     reader: ParquetRecordBatchReader,
 
-    expected_size: i64,
+    expected_rows: usize,
+    rows_read: usize,
+    finished: bool,
 
     // Buffers for the currently loaded batch
     // We hold the specific typed arrays to avoid downcasting on every row
@@ -35,16 +76,18 @@ pub struct ParquetUMIPairIter {
 }
 
 impl ParquetUMIPairIter {
-    pub fn new<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    pub fn new<P: AsRef<Path>>(path: P) -> Result<Self, IoError> {
         let file = File::open(path)?;
 
         let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
-        let num_rows = builder.metadata().file_metadata().num_rows();
+        let expected_rows = footer_row_count(&builder)?;
         let reader = builder.with_batch_size(8192).build()?;
 
         Ok(Self {
             reader,
-            expected_size: num_rows,
+            expected_rows,
+            rows_read: 0,
+            finished: false,
             col_src: None,
             col_dst: None,
             current_idx: 0,
@@ -52,42 +95,51 @@ impl ParquetUMIPairIter {
         })
     }
 
-    fn load_next_batch(&mut self) -> bool {
-        match self.reader.next() {
-            Some(Ok(batch)) => {
-                let src_array = batch
-                    .column_by_name("umi1")
-                    .expect("Could not find umi1 column in data")
-                    .as_any()
-                    .downcast_ref::<PrimitiveArray<UInt64Type>>()
-                    .expect("Column umi1 is not UInt64");
+    /// Number of rows reported by the parquet footer.
+    pub fn expected_rows(&self) -> usize {
+        self.expected_rows
+    }
 
-                let dst_array = batch
-                    .column_by_name("umi2")
-                    .expect("Could not find umi2 column in data")
-                    .as_any()
-                    .downcast_ref::<PrimitiveArray<UInt64Type>>()
-                    .expect("Column umi2 is not UInt64");
-
-                self.col_src = Some(src_array.clone());
-                self.col_dst = Some(dst_array.clone());
-
-                self.batch_len = batch.num_rows();
-                self.current_idx = 0;
-                true
+    /// Returns `Ok(false)` once every row reported by the footer has been read.
+    fn load_next_batch(&mut self) -> Result<bool, IoError> {
+        let batch = match self.reader.next() {
+            Some(batch) => batch?,
+            None => {
+                check_row_count(self.rows_read, self.expected_rows)?;
+                return Ok(false);
             }
-            _ => false, // End of file or error
-        }
+        };
+
+        self.col_src = Some(umi_column(&batch, "umi1")?.clone());
+        self.col_dst = Some(umi_column(&batch, "umi2")?.clone());
+
+        self.batch_len = batch.num_rows();
+        self.rows_read += self.batch_len;
+        self.current_idx = 0;
+        Ok(true)
     }
 }
 
 impl Iterator for ParquetUMIPairIter {
-    type Item = UMIPair;
+    type Item = Result<UMIPair, IoError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // If we are at the end of the current batch, load the next one
-        if self.current_idx >= self.batch_len && !self.load_next_batch() {
-            return None; // No more batches
+        if self.finished {
+            return None;
+        }
+
+        while self.current_idx >= self.batch_len {
+            match self.load_next_batch() {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.finished = true;
+                    return None;
+                }
+                Err(err) => {
+                    self.finished = true;
+                    return Some(Err(err));
+                }
+            }
         }
 
         let src = self.col_src.as_ref()?.value(self.current_idx);
@@ -95,16 +147,9 @@ impl Iterator for ParquetUMIPairIter {
 
         self.current_idx += 1;
 
-        Some((src as UMI, dst as UMI))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.expected_size as usize;
-        (len, Some(len))
+        Some(Ok((src as UMI, dst as UMI)))
     }
 }
-
-impl ExactSizeIterator for ParquetUMIPairIter {}
 
 /// Write an iterator of record batches to a parquet file at the given path.
 ///
@@ -138,60 +183,52 @@ where
 /// * `output_path`: path where the resulting filtered edgelist will be written
 /// * `node_partitioning`: partitioning to be used for detecting crossing edges
 /// * `mapping`: mapping between umis and node indices
+///
+/// The whole input is decoded and checked against the row count in its parquet
+/// footer before `output_path` is created, so an input that cannot be read in
+/// full leaves no output behind.
 pub fn filter_out_crossing_edges_from_edge_list<PIn: AsRef<Path>, POut: AsRef<Path>, T>(
     input_edgelist_path: &PIn,
     output_path: &POut,
     node_partitioning: &T,
     mapping: &UmiToNodeIndexMapping,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+) -> Result<(), IoError>
 where
     T: NodePartitioning,
 {
     let file = File::open(input_edgelist_path)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let expected_rows = footer_row_count(&builder)?;
     let mut fields = builder
         .schema()
         .fields()
         .iter()
         .cloned()
         .collect::<Vec<Arc<Field>>>();
-    let mut reader = builder.with_batch_size(8192).build()?;
+    let reader = builder.with_batch_size(8192).build()?;
 
-    let output_file = File::create(output_path)?;
     fields.push(Arc::new(Field::new("component", DataType::Utf8, true)));
     let new_schema = Arc::new(Schema::new(fields));
-    let mut writer = ArrowWriter::try_new(output_file, new_schema.clone(), None)?;
+    let mut writer = ArrowWriter::try_new(Vec::new(), new_schema.clone(), None)?;
+    let mut rows_read = 0usize;
 
-    while let Some(Ok(batch)) = reader.next() {
-        let component1_iter = batch
-            .column_by_name("umi1")
-            .expect("Could not find umi1 column in data")
-            .as_any()
-            .downcast_ref::<PrimitiveArray<UInt64Type>>()
-            .expect("Column umi1 is not UInt64")
-            .iter()
-            .map(|umi| {
-                let umi = umi.expect("umi1 column contains null values");
-                node_partitioning
-                    .get_node_to_partition_map()
-                    .get(mapping.map_umi_to_node_index(umi as UMI))
-                    .unwrap_or_else(|| panic!("umi {} not found in umi mapping", umi))
-            });
+    for batch in reader {
+        let batch = batch?;
+        rows_read += batch.num_rows();
 
-        let component2_iter = batch
-            .column_by_name("umi2")
-            .expect("Could not find umi2 column in data")
-            .as_any()
-            .downcast_ref::<PrimitiveArray<UInt64Type>>()
-            .expect("Column umi2 is not UInt64")
-            .iter()
-            .map(|umi| {
-                let umi = umi.expect("umi2 column contains null values");
-                node_partitioning
-                    .get_node_to_partition_map()
-                    .get(mapping.map_umi_to_node_index(umi as UMI))
-                    .unwrap_or_else(|| panic!("umi {} not found in umi mapping", umi))
-            });
+        let component1_iter = umi_column(&batch, "umi1")?.values().iter().map(|&umi| {
+            node_partitioning
+                .get_node_to_partition_map()
+                .get(mapping.map_umi_to_node_index(umi as UMI))
+                .unwrap_or_else(|| panic!("umi {} not found in umi mapping", umi))
+        });
+
+        let component2_iter = umi_column(&batch, "umi2")?.values().iter().map(|&umi| {
+            node_partitioning
+                .get_node_to_partition_map()
+                .get(mapping.map_umi_to_node_index(umi as UMI))
+                .unwrap_or_else(|| panic!("umi {} not found in umi mapping", umi))
+        });
 
         let component_col = StringArray::from(
             component1_iter
@@ -212,7 +249,10 @@ where
         }
     }
 
-    writer.close()?;
+    check_row_count(rows_read, expected_rows)?;
+
+    let encoded = writer.into_inner()?;
+    std::fs::write(output_path, encoded)?;
 
     Ok(())
 }
@@ -259,26 +299,45 @@ where
     write_record_batches_to_path(path, schema.clone(), record_batches, None)
 }
 
+/// Build a graph and UMI mapping from a parquet edge list.
+///
+/// # Panics
+/// If the edge list cannot be read in full; see
+/// [`try_create_graph_and_umi_mapping_from_parquet_file`].
 pub fn create_graph_and_umi_mapping_from_parquet_file<T>(
     parquet_file: &str,
 ) -> (UmiToNodeIndexMapping, Graph<T>)
 where
     T: EdgeWeight,
 {
+    try_create_graph_and_umi_mapping_from_parquet_file(parquet_file)
+        .unwrap_or_else(|err| panic!("Failed to read edge list {parquet_file}: {err}"))
+}
+
+/// Build a graph and UMI mapping from a parquet edge list.
+///
+/// Returns an error if any record batch fails to decode or if the number of
+/// decoded edges differs from the row count in the parquet footer.
+pub fn try_create_graph_and_umi_mapping_from_parquet_file<T>(
+    parquet_file: &str,
+) -> Result<(UmiToNodeIndexMapping, Graph<T>), IoError>
+where
+    T: EdgeWeight,
+{
     info!("Creating UMI mapping and graph edges...");
-    let pairs = ParquetUMIPairIter::new(parquet_file).expect("Failed to create ParquetUMIPairIter");
+    let pairs = ParquetUMIPairIter::new(parquet_file)?;
     // Mean degree about 3, so the node count is near 2E/3.
-    let num_pairs = pairs.size_hint().0;
+    let num_pairs = pairs.expected_rows();
     let mut umi_mapping = UmiToNodeIndexMapping::with_capacity(num_pairs.saturating_mul(2) / 3);
-    let triplets: Vec<(NodeIdx, NodeIdx, T)> = pairs
-        .map(|(src, dest)| {
-            let (src, dest) = (
-                umi_mapping.get_or_insert(src),
-                umi_mapping.get_or_insert(dest),
-            );
-            (src.min(dest), src.max(dest), T::one())
-        })
-        .collect();
+    let mut triplets: Vec<(NodeIdx, NodeIdx, T)> = Vec::with_capacity(num_pairs);
+    for pair in pairs {
+        let (src, dest) = pair?;
+        let (src, dest) = (
+            umi_mapping.get_or_insert(src),
+            umi_mapping.get_or_insert(dest),
+        );
+        triplets.push((src.min(dest), src.max(dest), T::one()));
+    }
 
     let num_nodes = umi_mapping.get_num_of_nodes();
     info!("Creating graph...");
@@ -289,7 +348,7 @@ where
         graph.get_edge_entry_count(),
         graph.get_total_edge_weight()
     );
-    (umi_mapping, graph)
+    Ok((umi_mapping, graph))
 }
 
 #[cfg(test)]
