@@ -10,6 +10,9 @@
 //! ```
 //!
 //! `--k` sets the threshold of the square-root merge of variant A2 (default 1).
+//!
+//! `--dataset 80cells` has no `0pc` file. For it the harness prints runtime, peak heap and the
+//! component counts only.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::env;
@@ -1123,7 +1126,20 @@ fn run(dataset_prefix: &str, variant: &str, sqrt_k: f64, shuffle_seed: Option<u6
 
     let (mapping_1pc, graph) =
         load_graph_from_parquet_with_edge_order(path_1pc.to_str().unwrap(), shuffle_seed);
-    let scoring = Scoring::new(path_0pc.to_str().unwrap(), &mapping_1pc, &graph);
+    // A dataset without a `0pc` file has no ground truth. Its `1pc` graph then stands in, so
+    // that the components of the result can still be counted, and every number that needs
+    // ground truth is left out of the output.
+    let has_ground_truth = path_0pc.exists();
+    if !has_ground_truth && variant.starts_with("oracle") {
+        eprintln!("Variant '{variant}' needs ground truth, and {dataset_prefix} has none.");
+        std::process::exit(1);
+    }
+    let path_cells = if has_ground_truth {
+        &path_0pc
+    } else {
+        &path_1pc
+    };
+    let scoring = Scoring::new(path_cells.to_str().unwrap(), &mapping_1pc, &graph);
     drop(mapping_1pc);
 
     let seed_label = shuffle_seed.map_or("none".to_string(), |s| s.to_string());
@@ -1133,18 +1149,29 @@ fn run(dataset_prefix: &str, variant: &str, sqrt_k: f64, shuffle_seed: Option<u6
         .iter()
         .filter(|&&size| size as usize >= MIN_PNA_COMPONENT_SIZE)
         .count();
-    println!(
-        "DATASET name={} variant={} shuffle_seed={} nodes={} edges={} crossing_edges={} crossing_pct={:.2} gt_cells={} gt_cells_ge_8k={}",
-        dataset_prefix,
-        variant,
-        seed_label,
-        scoring.num_nodes(),
-        scoring.edges.len(),
-        scoring.num_crossing_edges,
-        pct(scoring.num_crossing_edges, scoring.edges.len()),
-        gt_cells,
-        gt_large_cells
-    );
+    if has_ground_truth {
+        println!(
+            "DATASET name={} variant={} shuffle_seed={} nodes={} edges={} crossing_edges={} crossing_pct={:.2} gt_cells={} gt_cells_ge_8k={}",
+            dataset_prefix,
+            variant,
+            seed_label,
+            scoring.num_nodes(),
+            scoring.edges.len(),
+            scoring.num_crossing_edges,
+            pct(scoring.num_crossing_edges, scoring.edges.len()),
+            gt_cells,
+            gt_large_cells
+        );
+    } else {
+        println!(
+            "DATASET name={} variant={} shuffle_seed={} nodes={} edges={} ground_truth=none",
+            dataset_prefix,
+            variant,
+            seed_label,
+            scoring.num_nodes(),
+            scoring.edges.len()
+        );
+    }
     print_dataset_diagnostics(&graph);
 
     let mut recorder = Recorder::new();
@@ -1164,7 +1191,12 @@ fn run(dataset_prefix: &str, variant: &str, sqrt_k: f64, shuffle_seed: Option<u6
             "\t{0}_secs={1:.3}\t{0}_peak_heap_mb={2:.1}",
             stage.name, stage.secs, stage.peak_mb
         );
-        if let Some(fold) = &stage.fold {
+        if let Some(fold) = &stage.fold
+            && !has_ground_truth
+        {
+            println!("  groups={}", fold.num_groups);
+            result += &format!("\t{}_groups={}", stage.name, fold.num_groups);
+        } else if let Some(fold) = &stage.fold {
             println!(
                 "  groups={} crossing_folded={}/{} ({:.4}%) intra_folded={:.2}%",
                 fold.num_groups,
@@ -1198,8 +1230,20 @@ fn run(dataset_prefix: &str, variant: &str, sqrt_k: f64, shuffle_seed: Option<u6
         result += &format!("\tprocess_peak_rss_mb={rss:.1}");
     }
 
-    if let Some(communities) = communities {
-        let stats = scoring.final_stats(&communities);
+    if let Some(communities) = &communities
+        && !has_ground_truth
+    {
+        let stats = scoring.final_stats(communities);
+        println!(
+            "FINAL components={} components_ge_8k={} nodes_in_small_components={}",
+            stats.num_components, stats.large_components, stats.nodes_in_small_components
+        );
+        result += &format!(
+            "\tcomponents={}\tcomponents_ge_8k={}\tnodes_in_small_components={}",
+            stats.num_components, stats.large_components, stats.nodes_in_small_components
+        );
+    } else if let Some(communities) = &communities {
+        let stats = scoring.final_stats(communities);
         println!(
             "FINAL over_split_cells={} under_split_components={} crossing_retained={}/{} ({:.3}%) intra_preserved={:.4}%",
             stats.over_split_cells,
@@ -1274,8 +1318,9 @@ fn main() {
     let dataset_prefix = match dataset.as_str() {
         "40" | "40cells" | "mix_40cells" => "mix_40cells",
         "200" | "200cells" | "mix_200cells" => "mix_200cells",
+        "80" | "80cells" | "mix_80cells" => "mix_80cells",
         other => {
-            eprintln!("Unknown dataset '{other}'. Use --dataset 40cells or --dataset 200cells.");
+            eprintln!("Unknown dataset '{other}'. Use --dataset 40cells, 80cells or 200cells.");
             std::process::exit(1);
         }
     };
