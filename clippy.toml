@@ -1,1 +1,4 @@
-disallowed-types = ["std::collections::HashMap", "std::collections::HashSet"]
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "use `rustc_hash::FxHashMap` (`rustc-hash` is a workspace dependency)" },
+    { path = "std::collections::HashSet", reason = "use `rustc_hash::FxHashSet` (`rustc-hash` is a workspace dependency)" },
+]
