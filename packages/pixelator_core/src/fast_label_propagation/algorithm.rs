@@ -12,7 +12,7 @@ use crate::common::utils::NodeQueue;
 use crate::fast_label_propagation::strategies::AssignmentStrategy;
 
 pub fn fast_label_propagation<P>(
-    graph: &Graph<u8>,
+    graph: &Graph<usize>,
     epochs: u64,
     assignment_strategy: &dyn AssignmentStrategy<P>,
     mut node_partition: P,
@@ -28,7 +28,7 @@ where
 }
 
 pub fn label_propagation_epoch<P>(
-    graph: &Graph<u8>,
+    graph: &Graph<usize>,
     mut node_partition: P,
     assignment_strategy: &dyn AssignmentStrategy<P>,
 ) -> P
@@ -92,7 +92,7 @@ fn update_progress_bar(
 }
 
 /// Split disconnected partitions into their individual components
-pub fn clean_partitions<P>(graph: &Graph<u8>, node_partition: P) -> P
+pub fn clean_partitions<P>(graph: &Graph<usize>, node_partition: P) -> P
 where
     P: NodePartitioning,
 {
@@ -135,7 +135,7 @@ mod tests {
             (6, 9),
         ]);
 
-        let graph = Graph::<u8>::from_edges(edges.into_iter(), 10);
+        let graph = Graph::<usize>::from_edges(edges.into_iter(), 10);
         let mut partitioning = FastNodePartitioning::initialize_from_partitions(vec![
             //nodes:
             //  0, 1, 2, 3, 4, 5, 6, 7, 8, 9
@@ -181,7 +181,7 @@ mod tests {
         let edges = vec![(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3)];
         let num_nodes = 6;
         let edge_iter = edges_from_tuples(edges.clone());
-        let graph = Graph::<u8>::from_edges(edge_iter, num_nodes);
+        let graph = Graph::<usize>::from_edges(edge_iter, num_nodes);
 
         let partitioning = FastNodePartitioning::initialize_with_singlet_partitions(num_nodes);
 
@@ -198,7 +198,7 @@ mod tests {
 
     #[test]
     fn test_flp_2_communities() {
-        let graph = Graph::<u8>::from_edges(edges_from_tuples(get_2_communities_edges()), 8);
+        let graph = Graph::<usize>::from_edges(edges_from_tuples(get_2_communities_edges()), 8);
         let num_nodes = graph.get_num_nodes();
         let partitioning = FastNodePartitioning::initialize_with_singlet_partitions(num_nodes);
 
@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn test_clean_partitions_splits_disconnected_partitions() {
         // Path 0-1-2-3. Nodes 0, 1 and 3 share partition 5, but 3 is not connected to 0-1.
-        let graph = Graph::<u8>::from_edges(edges_from_tuples(vec![(0, 1), (1, 2), (2, 3)]), 4);
+        let graph = Graph::<usize>::from_edges(edges_from_tuples(vec![(0, 1), (1, 2), (2, 3)]), 4);
         let partitioning = FastNodePartitioning::initialize_from_partitions(vec![5, 5, 6, 5]);
 
         let cleaned = clean_partitions(&graph, partitioning);

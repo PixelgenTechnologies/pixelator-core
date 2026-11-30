@@ -22,14 +22,14 @@ const HAMMING_THRESHOLD: u8 = 2;
 const MAX_DEGREE: usize = 1;
 
 struct Dataset {
-    graph: Graph<u8>,
+    graph: Graph<usize>,
     mapping: UmiToNodeIndexMapping,
 }
 
 fn dataset() -> &'static Dataset {
     static DATASET: OnceLock<Dataset> = OnceLock::new();
     DATASET.get_or_init(|| {
-        let (mapping, graph) = create_graph_and_umi_mapping_from_parquet_file::<u8>(PATH);
+        let (mapping, graph) = create_graph_and_umi_mapping_from_parquet_file::<usize>(PATH);
         Dataset { graph, mapping }
     })
 }

@@ -350,23 +350,6 @@ where
     CsMat::new((num_nodes, num_nodes), indptr, indices, data)
 }
 
-impl From<Graph<u8>> for Graph<usize> {
-    fn from(graph: Graph<u8>) -> Graph<usize> {
-        let shape = graph.adjacency_matrix.shape();
-        let indptr = graph.adjacency_matrix.indptr();
-        let indices = graph.adjacency_matrix.indices();
-        let data = graph.adjacency_matrix.data();
-        let adjacency_matrix = CsMat::new(
-            shape,
-            indptr.as_slice().unwrap().into(),
-            indices.into(),
-            data.iter().map(|&v| v as usize).collect(),
-        );
-
-        Graph::<usize>::from_adjacency_matrix(adjacency_matrix)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,6 +371,20 @@ mod tests {
         let graph = Graph::<u8>::from_edges(edges.into_iter(), 3);
         assert_eq!(graph.get_edge_entry_count(), 4);
         assert_eq!(graph.get_total_edge_weight(), 5);
+    }
+
+    #[test]
+    fn test_duplicate_edges_are_summed_past_u8_range() {
+        // 300 copies of (0, 1) (both directions) and 256 copies of (1, 2) would wrap in a `u8`.
+        let pairs = std::iter::repeat_n((0, 1), 200)
+            .chain(std::iter::repeat_n((1, 0), 100))
+            .chain(std::iter::repeat_n((1, 2), 256));
+
+        let graph = Graph::<usize>::from_edges(edges_from_tuples(pairs), 3);
+
+        assert_eq!(graph.get_edge_weight(0, 1), Some(300));
+        assert_eq!(graph.get_edge_weight(1, 2), Some(256));
+        assert_eq!(graph.get_total_edge_weight(), 556);
     }
 
     #[test]

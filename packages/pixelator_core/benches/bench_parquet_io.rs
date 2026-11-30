@@ -50,7 +50,7 @@ fn bench_create_graph_from_parquet(bencher: Bencher) {
     parquet_path.push("test_data/mix_40cells_0pc.parquet");
 
     bencher.bench_local(move || {
-        let _ = create_graph_and_umi_mapping_from_parquet_file::<u8>(
+        let _ = create_graph_and_umi_mapping_from_parquet_file::<usize>(
             parquet_path
                 .to_str()
                 .expect("Failed to convert PathBuf to &str"),

@@ -24,7 +24,7 @@ fn parquet_path(file_name: &str) -> PathBuf {
 #[divan::bench(sample_count = 1, sample_size = 1)]
 fn mem_graph_construction() {
     let path = parquet_path("mix_40cells_0pc.parquet");
-    let _ = create_graph_and_umi_mapping_from_parquet_file::<u8>(
+    let _ = create_graph_and_umi_mapping_from_parquet_file::<usize>(
         path.to_str().expect("Failed to convert PathBuf to &str"),
     );
 }
@@ -33,7 +33,7 @@ fn mem_graph_construction() {
 #[divan::bench(sample_count = 1, sample_size = 1)]
 fn mem_fast_label_propagation(bencher: Bencher) {
     let path = parquet_path("mix_40cells_0pc.parquet");
-    let (_umi_mapping, graph) = create_graph_and_umi_mapping_from_parquet_file::<u8>(
+    let (_umi_mapping, graph) = create_graph_and_umi_mapping_from_parquet_file::<usize>(
         path.to_str().expect("Failed to convert PathBuf to &str"),
     );
     drop(_umi_mapping);

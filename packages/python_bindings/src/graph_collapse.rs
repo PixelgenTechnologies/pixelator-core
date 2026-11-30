@@ -172,7 +172,7 @@ fn collapse_component(
     let umi_mapping = UmiToNodeIndexMapping::from_umi_pairs(umi_pairs.clone());
     let num_nodes = umi_mapping.get_num_of_nodes();
     let edges = umi_mapping.map_umi_pair_iterator_to_edge(umi_pairs);
-    let graph = Graph::<u8>::from_edges(edges, num_nodes);
+    let graph = Graph::<usize>::from_edges(edges, num_nodes);
 
     let (targets, stats) = graph_collapse(
         &graph,

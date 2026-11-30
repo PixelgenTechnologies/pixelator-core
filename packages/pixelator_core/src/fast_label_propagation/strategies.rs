@@ -8,7 +8,7 @@ use crate::common::utils::{NodeQueue, mode_via_sort};
 pub trait AssignmentStrategy<P> {
     fn assign(
         &self,
-        graph: &Graph<u8>,
+        graph: &Graph<usize>,
         node_partition: &mut P,
         node_queue: &mut NodeQueue,
         current_node: NodeIdx,
@@ -20,7 +20,7 @@ pub struct DefaultAssignmentStrategy;
 impl AssignmentStrategy<FastNodePartitioning> for DefaultAssignmentStrategy {
     fn assign(
         &self,
-        graph: &Graph<u8>,
+        graph: &Graph<usize>,
         node_partition: &mut FastNodePartitioning,
         node_queue: &mut NodeQueue,
         current_node: NodeIdx,
