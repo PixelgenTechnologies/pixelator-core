@@ -90,7 +90,10 @@ impl ParquetUMIPairIter {
                 self.current_idx = 0;
                 true
             }
-            _ => false, // End of file or error
+            // A batch that cannot be decoded must not look like the end of the file, or the
+            // graph would silently be built from the rows read so far.
+            Some(Err(e)) => panic!("failed to read edgelist batch: {e}"),
+            None => false,
         }
     }
 }
@@ -169,14 +172,15 @@ where
         .iter()
         .cloned()
         .collect::<Vec<Arc<Field>>>();
-    let mut reader = builder.with_batch_size(8192).build()?;
+    let reader = builder.with_batch_size(8192).build()?;
 
     let output_file = File::create(output_path)?;
     fields.push(Arc::new(Field::new("component", DataType::Utf8, true)));
     let new_schema = Arc::new(Schema::new(fields));
     let mut writer = ArrowWriter::try_new(output_file, new_schema.clone(), None)?;
 
-    while let Some(Ok(batch)) = reader.next() {
+    for batch in reader {
+        let batch = batch.expect("failed to read edgelist batch");
         let component1_iter = batch
             .column_by_name("umi1")
             .expect("Could not find umi1 column in data")
@@ -521,5 +525,77 @@ mod tests {
     fn test_graph_from_edgelist_panics_on_null_umi2() {
         let file = write_edgelist(vec![Some(1), Some(2)], vec![Some(2), None]);
         create_graph_and_umi_mapping_from_parquet_file::<u8>(file.path().to_str().unwrap());
+    }
+
+    /// Writes a four-row edgelist in two row groups, then overwrites the `umi1` column
+    /// chunk of the second one. The footer stays readable, but that row group cannot be
+    /// decoded.
+    fn write_edgelist_with_damaged_row_group() -> NamedTempFile {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("umi1", DataType::UInt64, false),
+            Field::new("umi2", DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(UInt64Array::from(vec![2, 3, 4, 5])),
+            ],
+        )
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        let file = NamedTempFile::new().expect("Failed to create tmp file");
+        write_record_batches_to_path(
+            file.path(),
+            schema,
+            std::iter::once(batch),
+            Some(properties),
+        )
+        .expect("Failed to write edgelist");
+
+        let metadata = ParquetRecordBatchReaderBuilder::try_new(File::open(file.path()).unwrap())
+            .unwrap()
+            .metadata()
+            .clone();
+        assert_eq!(metadata.num_row_groups(), 2);
+        let (start, len) = metadata.row_group(1).column(0).byte_range();
+
+        let mut bytes = std::fs::read(file.path()).unwrap();
+        bytes[start as usize..(start + len) as usize].fill(0xFF);
+        std::fs::write(file.path(), bytes).unwrap();
+        file
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to read edgelist batch")]
+    fn test_graph_from_edgelist_panics_on_unreadable_batch() {
+        let file = write_edgelist_with_damaged_row_group();
+        create_graph_and_umi_mapping_from_parquet_file::<u8>(file.path().to_str().unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to read edgelist batch")]
+    fn test_filter_edge_list_panics_on_unreadable_batch() {
+        // The mapping comes from an intact copy of the same UMIs, as the export is
+        // normally run after the graph has been built.
+        let intact = write_edgelist(
+            vec![Some(1), Some(2), Some(3), Some(4)],
+            vec![Some(2), Some(3), Some(4), Some(5)],
+        );
+        let (umi_mapping, graph) =
+            create_graph_and_umi_mapping_from_parquet_file::<u8>(intact.path().to_str().unwrap());
+        let partitioning =
+            FastNodePartitioning::initialize_with_singlet_partitions(graph.get_num_nodes());
+
+        let damaged = write_edgelist_with_damaged_row_group();
+        let output = NamedTempFile::new().expect("Failed to create tmp file");
+        let _ = filter_out_crossing_edges_from_edge_list(
+            &damaged.path(),
+            &output.path(),
+            &partitioning,
+            &umi_mapping,
+        );
     }
 }
