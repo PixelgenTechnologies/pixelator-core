@@ -16,7 +16,7 @@ pub use filters::{DEFAULT_LBS_OVERLAP_MAX_EDITS, FilterConfig};
 pub use lbs_searcher::LbsSearcher;
 pub use row::Row;
 
-use filters::{avg_phred_below, has_n, umi_base_freq_exceeds};
+use filters::{assert_acgtn, avg_phred_below, has_n, umi_base_freq_exceeds};
 
 /// Decides whether a read yields an edgelist row, and builds the row if it does.
 ///
@@ -98,6 +98,11 @@ impl Extractor {
 
         let (umi_start, umi_end) = self.layout.get(side, strand).umi;
         let umi_slice = seq.get(umi_start..umi_end).ok_or(DropReason::TooShort)?;
+
+        // Anything but ACGTN in the informative regions means corrupted input:
+        // abort before the `N` check so it can't be masked by a `HasN` drop.
+        assert_acgtn(r.id(), "pid", pid_start, pid_slice);
+        assert_acgtn(r.id(), "umi", umi_start, umi_slice);
 
         // Only the informative regions (pid + umi) are checked for `N`; linker/uei
         // bases are ignored. Checked before the quality gate so a read that is both
@@ -436,6 +441,30 @@ mod tests {
             .extract(&Read::SingleForward(&mutated_ref))
             .expect("near-match read should be recovered");
         assert_eq!(recovered.marker_idx1, baseline.marker_idx1);
+    }
+
+    /// A corrupt byte in the UMI aborts even when the pid holds an `N`, which
+    /// alone would only drop the read as `HasN`.
+    #[test]
+    #[should_panic(expected = "Corrupt read")]
+    fn corrupt_byte_aborts_instead_of_dropping_as_has_n() {
+        let assay = proxiome_v2_assay();
+        let markers = proxiome_v2_marker_sequences();
+        let mix = ReadMixConfig {
+            frac_has_n: 0.0,
+            frac_unknown_pid: 0.0,
+            read_len: 150,
+        };
+        let mut record = generate_single_reads(&assay, &markers, 1, mix, 1, Strand::Forward)
+            .pop()
+            .expect("one read generated");
+        let (pid_start, _) = assay.forward_bounds("pid-1").expect("pid-1 bounds");
+        let (umi_start, _) = assay.forward_bounds("umi-1").expect("umi-1 bounds");
+        record.seq[pid_start] = b'N';
+        record.seq[umi_start] = 0xff;
+
+        let record_ref = &record;
+        let _ = extractor().extract(&Read::SingleForward(&record_ref));
     }
 
     #[test]

@@ -3,6 +3,27 @@ pub(super) fn has_n(seq: &[u8]) -> bool {
     seq.contains(&b'N')
 }
 
+/// Panics if `region` holds a byte other than uppercase `A`, `C`, `G`, `T` or `N`.
+///
+/// Any such byte means the FASTQ was corrupted (e.g. during decompression), so
+/// we abort rather than interpret damaged data. `start` is the region's offset
+/// in the read, used to report the absolute position.
+pub(super) fn assert_acgtn(read_id: &[u8], region_name: &str, start: usize, region: &[u8]) {
+    if let Some((i, &byte)) = region
+        .iter()
+        .enumerate()
+        .find(|(_, b)| !matches!(b, b'A' | b'C' | b'G' | b'T' | b'N'))
+    {
+        panic!(
+            "Corrupt read {:?}: unexpected byte '{}' at position {} (in the {region_name} \
+             region); expected A, C, G, T or N. The input FASTQ may be corrupted.",
+            String::from_utf8_lossy(read_id),
+            byte.escape_ascii(),
+            start + i,
+        );
+    }
+}
+
 /// Returns whether the mean Phred+33 quality across the informative `regions`
 /// (pid + umi) is strictly below `min`.
 ///
@@ -104,6 +125,31 @@ mod tests {
     #[test]
     fn has_n_empty_slice_is_false() {
         assert!(!has_n(b""));
+    }
+
+    #[test]
+    fn assert_acgtn_accepts_acgt_and_n() {
+        assert_acgtn(b"read1", "pid", 0, b"ACGTNNACGT");
+        assert_acgtn(b"read1", "pid", 0, b"");
+    }
+
+    #[test]
+    #[should_panic(expected = "Corrupt read \"read1\": unexpected byte '\\xff' at position 13")]
+    fn assert_acgtn_panics_with_read_and_position() {
+        // Offset 3 in a region starting at 10 is position 13 in the read.
+        assert_acgtn(b"read1", "umi", 10, b"ACG\xffT");
+    }
+
+    #[test]
+    #[should_panic(expected = "Corrupt read")]
+    fn assert_acgtn_rejects_lowercase() {
+        assert_acgtn(b"read1", "pid", 0, b"ACgT");
+    }
+
+    #[test]
+    #[should_panic(expected = "Corrupt read")]
+    fn assert_acgtn_rejects_iupac_codes() {
+        assert_acgtn(b"read1", "pid", 0, b"ACRT");
     }
 
     #[test]
