@@ -69,6 +69,20 @@ impl ParquetUMIPairIter {
                     .downcast_ref::<PrimitiveArray<UInt64Type>>()
                     .expect("Column umi2 is not UInt64");
 
+                // `PrimitiveArray::value` ignores the validity bitmap and returns the
+                // (typically zero) slot of a null, which would silently merge unrelated
+                // nodes into a fake UMI 0.
+                assert_eq!(
+                    src_array.null_count(),
+                    0,
+                    "umi1 column contains null values"
+                );
+                assert_eq!(
+                    dst_array.null_count(),
+                    0,
+                    "umi2 column contains null values"
+                );
+
                 self.col_src = Some(src_array.clone());
                 self.col_dst = Some(dst_array.clone());
 
@@ -465,5 +479,47 @@ mod tests {
             builder.metadata().row_group(0).column(0).compression(),
             Compression::SNAPPY,
         );
+    }
+
+    /// Writes a nullable two-row edgelist to a temporary file.
+    fn write_edgelist(umi1: Vec<Option<u64>>, umi2: Vec<Option<u64>>) -> NamedTempFile {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("umi1", DataType::UInt64, true),
+            Field::new("umi2", DataType::UInt64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(umi1)),
+                Arc::new(UInt64Array::from(umi2)),
+            ],
+        )
+        .unwrap();
+        let file = NamedTempFile::new().expect("Failed to create tmp file");
+        write_record_batches_to_path(file.path(), schema, std::iter::once(batch), None)
+            .expect("Failed to write edgelist");
+        file
+    }
+
+    #[test]
+    fn test_graph_from_edgelist_without_nulls() {
+        let file = write_edgelist(vec![Some(1), Some(2)], vec![Some(2), Some(3)]);
+        let (_, graph) =
+            create_graph_and_umi_mapping_from_parquet_file::<u8>(file.path().to_str().unwrap());
+        assert_eq!(graph.get_num_nodes(), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "umi1 column contains null values")]
+    fn test_graph_from_edgelist_panics_on_null_umi1() {
+        let file = write_edgelist(vec![Some(1), None], vec![Some(2), Some(3)]);
+        create_graph_and_umi_mapping_from_parquet_file::<u8>(file.path().to_str().unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "umi2 column contains null values")]
+    fn test_graph_from_edgelist_panics_on_null_umi2() {
+        let file = write_edgelist(vec![Some(1), Some(2)], vec![Some(2), None]);
+        create_graph_and_umi_mapping_from_parquet_file::<u8>(file.path().to_str().unwrap());
     }
 }
