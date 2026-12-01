@@ -160,9 +160,14 @@ pub fn edgelist<P: AsRef<Path>>(
         .transpose();
 
     // Surface all errors that may have occured during processing and writing.
-    pipeline?;
+    //
+    // The writers come first: a writer that stops early (disk full, I/O error)
+    // drops its receiver, so the workers then fail with "sending on a closed
+    // channel". That is only a symptom, and reporting it would hide the writer's
+    // own error, which names the actual cause.
     writer?;
     dropped_writer?;
+    pipeline?;
 
     Ok(stats)
 }
@@ -216,6 +221,48 @@ mod tests {
     }
 
     const N: usize = 1000;
+
+    /// When the writer cannot create its output file it stops at once and the
+    /// workers' sends fail with "sending on a closed channel". The error returned
+    /// must be the writer's, not that symptom.
+    #[test]
+    fn edgelist_reports_the_writer_error_not_the_closed_channel() {
+        let reads = generate_single_reads(
+            &proxiome_v2_assay(),
+            &proxiome_v2_marker_sequences(),
+            N,
+            valid_mix(),
+            0,
+            Strand::Forward,
+        );
+        // Enough reads that the workers are still sending once the writer is gone.
+        let fastq = records_to_fastq(reads.iter()).repeat(200);
+
+        let tmpdir = tempfile::tempdir().expect("create tempdir");
+        // Make the output path (`sample.parquet`) a directory instead of a file, so the
+        // writer's `File::create` fails at once and the workers then hit a closed channel.
+        std::fs::create_dir(tmpdir.path().join("sample.parquet")).expect("create directory");
+
+        let Err(err) = edgelist(
+            FastqInput::SingleForward(Box::new(Cursor::new(fastq))),
+            "sample".to_string(),
+            proxiome_v2_assay(),
+            proxiome_v2_panel(),
+            tmpdir.path(),
+            2,
+            FilterConfig::default(),
+            false,
+            Arc::new(AtomicU64::new(0)),
+        ) else {
+            panic!("the writer cannot create its output file");
+        };
+
+        let message = err.to_string();
+        assert!(
+            !message.contains("closed channel"),
+            "the writer's error was hidden behind: {message}"
+        );
+    }
 
     const EDGELIST_COLUMNS: [&str; 6] = [
         "marker_1",
