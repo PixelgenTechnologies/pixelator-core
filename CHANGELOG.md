@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.1](https://github.com/PixelgenTechnologies/pixelator-core/compare/v3.0.0...v3.0.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* abort with a detailed message on corrupt bases in pid/UMI ([#76](https://github.com/PixelgenTechnologies/pixelator-core/issues/76)) ([f883b97](https://github.com/PixelgenTechnologies/pixelator-core/commit/f883b97aa458ad64d8d17402c9cd50e5ca98f9d5))
+* build Graph&lt;usize&gt; everywhere so duplicate edge counts cannot wrap ([#78](https://github.com/PixelgenTechnologies/pixelator-core/issues/78)) ([6125b8b](https://github.com/PixelgenTechnologies/pixelator-core/commit/6125b8b1611ccf448ec4feed289803562f109912))
+* panic on null UMIs in edgelist instead of reading them as UMI 0 ([#79](https://github.com/PixelgenTechnologies/pixelator-core/issues/79)) ([c69fa12](https://github.com/PixelgenTechnologies/pixelator-core/commit/c69fa12c579eb5538095ea702a7da00a9ef88527))
+* panic on unreadable edgelist batches instead of treating them as end of file ([#80](https://github.com/PixelgenTechnologies/pixelator-core/issues/80)) ([4bdcee5](https://github.com/PixelgenTechnologies/pixelator-core/commit/4bdcee558e946011e23e08337510b316bb2e28eb))
+* report the writer error instead of "sending on a closed channel" ([#82](https://github.com/PixelgenTechnologies/pixelator-core/issues/82)) ([01a6a50](https://github.com/PixelgenTechnologies/pixelator-core/commit/01a6a507fcdb6de419c9f80c9ecbb7aa78911484))
+
 ## [3.0.0](https://github.com/PixelgenTechnologies/pixelator-core/compare/v2.0.0...v3.0.0) (2026-11-26)
 
 
