@@ -42,7 +42,8 @@ jobs:
           EOF
 
       - name: deploy docs to gh-page
-        if: github.event_name == 'release'
+        # Prereleases must not overwrite the published docs.
+        if: github.event_name == 'release' && !github.event.release.prerelease
         uses: JamesIves/github-pages-deploy-action@v4
         with:
           branch: gh-page

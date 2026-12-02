@@ -12,6 +12,8 @@ concurrency:
 jobs:
   fast-forward-main:
     name: Fast-forward main to release tag
+    # Prereleases (e.g. v3.0.1-rc.1) must not move the "latest release" pointer.
+    if: ${{ !github.event.release.prerelease }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
