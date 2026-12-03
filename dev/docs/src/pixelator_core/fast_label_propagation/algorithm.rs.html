@@ -12,7 +12,7 @@
 <a href=#12 id=12 data-nosnippet>12</a><span class="kw">use </span><span class="kw">crate</span>::fast_label_propagation::strategies::AssignmentStrategy;
 <a href=#13 id=13 data-nosnippet>13</a>
 <a href=#14 id=14 data-nosnippet>14</a><span class="kw">pub fn </span>fast_label_propagation&lt;P&gt;(
-<a href=#15 id=15 data-nosnippet>15</a>    graph: <span class="kw-2">&amp;</span>Graph&lt;u8&gt;,
+<a href=#15 id=15 data-nosnippet>15</a>    graph: <span class="kw-2">&amp;</span>Graph&lt;usize&gt;,
 <a href=#16 id=16 data-nosnippet>16</a>    epochs: u64,
 <a href=#17 id=17 data-nosnippet>17</a>    assignment_strategy: <span class="kw-2">&amp;</span><span class="kw">dyn </span>AssignmentStrategy&lt;P&gt;,
 <a href=#18 id=18 data-nosnippet>18</a>    <span class="kw-2">mut </span>node_partition: P,
@@ -28,7 +28,7 @@
 <a href=#28 id=28 data-nosnippet>28</a>}
 <a href=#29 id=29 data-nosnippet>29</a>
 <a href=#30 id=30 data-nosnippet>30</a><span class="kw">pub fn </span>label_propagation_epoch&lt;P&gt;(
-<a href=#31 id=31 data-nosnippet>31</a>    graph: <span class="kw-2">&amp;</span>Graph&lt;u8&gt;,
+<a href=#31 id=31 data-nosnippet>31</a>    graph: <span class="kw-2">&amp;</span>Graph&lt;usize&gt;,
 <a href=#32 id=32 data-nosnippet>32</a>    <span class="kw-2">mut </span>node_partition: P,
 <a href=#33 id=33 data-nosnippet>33</a>    assignment_strategy: <span class="kw-2">&amp;</span><span class="kw">dyn </span>AssignmentStrategy&lt;P&gt;,
 <a href=#34 id=34 data-nosnippet>34</a>) -&gt; P
@@ -92,7 +92,7 @@
 <a href=#92 id=92 data-nosnippet>92</a>}
 <a href=#93 id=93 data-nosnippet>93</a>
 <a href=#94 id=94 data-nosnippet>94</a><span class="doccomment">/// Split disconnected partitions into their individual components
-<a href=#95 id=95 data-nosnippet>95</a></span><span class="kw">pub fn </span>clean_partitions&lt;P&gt;(graph: <span class="kw-2">&amp;</span>Graph&lt;u8&gt;, node_partition: P) -&gt; P
+<a href=#95 id=95 data-nosnippet>95</a></span><span class="kw">pub fn </span>clean_partitions&lt;P&gt;(graph: <span class="kw-2">&amp;</span>Graph&lt;usize&gt;, node_partition: P) -&gt; P
 <a href=#96 id=96 data-nosnippet>96</a><span class="kw">where
 <a href=#97 id=97 data-nosnippet>97</a>    </span>P: NodePartitioning,
 <a href=#98 id=98 data-nosnippet>98</a>{
@@ -135,7 +135,7 @@
 <a href=#135 id=135 data-nosnippet>135</a>            (<span class="number">6</span>, <span class="number">9</span>),
 <a href=#136 id=136 data-nosnippet>136</a>        ]);
 <a href=#137 id=137 data-nosnippet>137</a>
-<a href=#138 id=138 data-nosnippet>138</a>        <span class="kw">let </span>graph = Graph::&lt;u8&gt;::from_edges(edges.into_iter(), <span class="number">10</span>);
+<a href=#138 id=138 data-nosnippet>138</a>        <span class="kw">let </span>graph = Graph::&lt;usize&gt;::from_edges(edges.into_iter(), <span class="number">10</span>);
 <a href=#139 id=139 data-nosnippet>139</a>        <span class="kw">let </span><span class="kw-2">mut </span>partitioning = FastNodePartitioning::initialize_from_partitions(<span class="macro">vec!</span>[
 <a href=#140 id=140 data-nosnippet>140</a>            <span class="comment">//nodes:
 <a href=#141 id=141 data-nosnippet>141</a>            //  0, 1, 2, 3, 4, 5, 6, 7, 8, 9
@@ -181,7 +181,7 @@
 <a href=#181 id=181 data-nosnippet>181</a>        </span><span class="kw">let </span>edges = <span class="macro">vec!</span>[(<span class="number">0</span>, <span class="number">1</span>), (<span class="number">1</span>, <span class="number">2</span>), (<span class="number">2</span>, <span class="number">0</span>), (<span class="number">3</span>, <span class="number">4</span>), (<span class="number">4</span>, <span class="number">5</span>), (<span class="number">5</span>, <span class="number">3</span>)];
 <a href=#182 id=182 data-nosnippet>182</a>        <span class="kw">let </span>num_nodes = <span class="number">6</span>;
 <a href=#183 id=183 data-nosnippet>183</a>        <span class="kw">let </span>edge_iter = edges_from_tuples(edges.clone());
-<a href=#184 id=184 data-nosnippet>184</a>        <span class="kw">let </span>graph = Graph::&lt;u8&gt;::from_edges(edge_iter, num_nodes);
+<a href=#184 id=184 data-nosnippet>184</a>        <span class="kw">let </span>graph = Graph::&lt;usize&gt;::from_edges(edge_iter, num_nodes);
 <a href=#185 id=185 data-nosnippet>185</a>
 <a href=#186 id=186 data-nosnippet>186</a>        <span class="kw">let </span>partitioning = FastNodePartitioning::initialize_with_singlet_partitions(num_nodes);
 <a href=#187 id=187 data-nosnippet>187</a>
@@ -198,7 +198,7 @@
 <a href=#198 id=198 data-nosnippet>198</a>
 <a href=#199 id=199 data-nosnippet>199</a>    <span class="attr">#[test]
 <a href=#200 id=200 data-nosnippet>200</a>    </span><span class="kw">fn </span>test_flp_2_communities() {
-<a href=#201 id=201 data-nosnippet>201</a>        <span class="kw">let </span>graph = Graph::&lt;u8&gt;::from_edges(edges_from_tuples(get_2_communities_edges()), <span class="number">8</span>);
+<a href=#201 id=201 data-nosnippet>201</a>        <span class="kw">let </span>graph = Graph::&lt;usize&gt;::from_edges(edges_from_tuples(get_2_communities_edges()), <span class="number">8</span>);
 <a href=#202 id=202 data-nosnippet>202</a>        <span class="kw">let </span>num_nodes = graph.get_num_nodes();
 <a href=#203 id=203 data-nosnippet>203</a>        <span class="kw">let </span>partitioning = FastNodePartitioning::initialize_with_singlet_partitions(num_nodes);
 <a href=#204 id=204 data-nosnippet>204</a>
@@ -266,7 +266,7 @@
 <a href=#266 id=266 data-nosnippet>266</a>    <span class="attr">#[test]
 <a href=#267 id=267 data-nosnippet>267</a>    </span><span class="kw">fn </span>test_clean_partitions_splits_disconnected_partitions() {
 <a href=#268 id=268 data-nosnippet>268</a>        <span class="comment">// Path 0-1-2-3. Nodes 0, 1 and 3 share partition 5, but 3 is not connected to 0-1.
-<a href=#269 id=269 data-nosnippet>269</a>        </span><span class="kw">let </span>graph = Graph::&lt;u8&gt;::from_edges(edges_from_tuples(<span class="macro">vec!</span>[(<span class="number">0</span>, <span class="number">1</span>), (<span class="number">1</span>, <span class="number">2</span>), (<span class="number">2</span>, <span class="number">3</span>)]), <span class="number">4</span>);
+<a href=#269 id=269 data-nosnippet>269</a>        </span><span class="kw">let </span>graph = Graph::&lt;usize&gt;::from_edges(edges_from_tuples(<span class="macro">vec!</span>[(<span class="number">0</span>, <span class="number">1</span>), (<span class="number">1</span>, <span class="number">2</span>), (<span class="number">2</span>, <span class="number">3</span>)]), <span class="number">4</span>);
 <a href=#270 id=270 data-nosnippet>270</a>        <span class="kw">let </span>partitioning = FastNodePartitioning::initialize_from_partitions(<span class="macro">vec!</span>[<span class="number">5</span>, <span class="number">5</span>, <span class="number">6</span>, <span class="number">5</span>]);
 <a href=#271 id=271 data-nosnippet>271</a>
 <a href=#272 id=272 data-nosnippet>272</a>        <span class="kw">let </span>cleaned = clean_partitions(<span class="kw-2">&amp;</span>graph, partitioning);

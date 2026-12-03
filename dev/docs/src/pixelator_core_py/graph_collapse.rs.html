@@ -172,7 +172,7 @@
 <a href=#172 id=172 data-nosnippet>172</a>    <span class="kw">let </span>umi_mapping = UmiToNodeIndexMapping::from_umi_pairs(umi_pairs.clone());
 <a href=#173 id=173 data-nosnippet>173</a>    <span class="kw">let </span>num_nodes = umi_mapping.get_num_of_nodes();
 <a href=#174 id=174 data-nosnippet>174</a>    <span class="kw">let </span>edges = umi_mapping.map_umi_pair_iterator_to_edge(umi_pairs);
-<a href=#175 id=175 data-nosnippet>175</a>    <span class="kw">let </span>graph = Graph::&lt;u8&gt;::from_edges(edges, num_nodes);
+<a href=#175 id=175 data-nosnippet>175</a>    <span class="kw">let </span>graph = Graph::&lt;usize&gt;::from_edges(edges, num_nodes);
 <a href=#176 id=176 data-nosnippet>176</a>
 <a href=#177 id=177 data-nosnippet>177</a>    <span class="kw">let </span>(targets, stats) = graph_collapse(
 <a href=#178 id=178 data-nosnippet>178</a>        <span class="kw-2">&amp;</span>graph,

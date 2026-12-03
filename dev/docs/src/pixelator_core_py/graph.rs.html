@@ -92,7 +92,7 @@
 <a href=#92 id=92 data-nosnippet>92</a>    parquet_file: <span class="kw-2">&amp;</span>str,
 <a href=#93 id=93 data-nosnippet>93</a>) -&gt; PyResult&lt;(usize, usize, usize, f64)&gt; {
 <a href=#94 id=94 data-nosnippet>94</a>    detach_io(py, || {
-<a href=#95 id=95 data-nosnippet>95</a>        <span class="kw">let </span>(<span class="kw">_</span>, graph) = create_graph_and_umi_mapping_from_parquet_file::&lt;u8&gt;(parquet_file);
+<a href=#95 id=95 data-nosnippet>95</a>        <span class="kw">let </span>(<span class="kw">_</span>, graph) = create_graph_and_umi_mapping_from_parquet_file::&lt;usize&gt;(parquet_file);
 <a href=#96 id=96 data-nosnippet>96</a>        <span class="kw">let </span>graph_properties = GraphProperties::new(<span class="kw-2">&amp;</span>graph);
 <a href=#97 id=97 data-nosnippet>97</a>
 <a href=#98 id=98 data-nosnippet>98</a>        <span class="prelude-val">Ok</span>((
@@ -198,7 +198,7 @@
 <a href=#198 id=198 data-nosnippet>198</a>)&gt; {
 <a href=#199 id=199 data-nosnippet>199</a>    detach_io(py, || {
 <a href=#200 id=200 data-nosnippet>200</a>        <span class="kw">let </span>(umi_mapping, graph) =
-<a href=#201 id=201 data-nosnippet>201</a>            create_graph_and_umi_mapping_from_parquet_file::&lt;u8&gt;(parquet_file);
+<a href=#201 id=201 data-nosnippet>201</a>            create_graph_and_umi_mapping_from_parquet_file::&lt;usize&gt;(parquet_file);
 <a href=#202 id=202 data-nosnippet>202</a>        checkpoint();
 <a href=#203 id=203 data-nosnippet>203</a>        <span class="kw">let </span>quality_function = Modularity::new(resolution, graph.get_total_edge_weight());
 <a href=#204 id=204 data-nosnippet>204</a>
@@ -260,7 +260,7 @@
 <a href=#260 id=260 data-nosnippet>260</a>) -&gt; PyResult&lt;usize&gt; {
 <a href=#261 id=261 data-nosnippet>261</a>    detach_io(py, || {
 <a href=#262 id=262 data-nosnippet>262</a>        <span class="kw">let </span>(umi_mapping, graph) =
-<a href=#263 id=263 data-nosnippet>263</a>            create_graph_and_umi_mapping_from_parquet_file::&lt;u8&gt;(parquet_file);
+<a href=#263 id=263 data-nosnippet>263</a>            create_graph_and_umi_mapping_from_parquet_file::&lt;usize&gt;(parquet_file);
 <a href=#264 id=264 data-nosnippet>264</a>
 <a href=#265 id=265 data-nosnippet>265</a>        <span class="kw">let </span>node_to_component = graph.connected_components();
 <a href=#266 id=266 data-nosnippet>266</a>        <span class="kw">let </span>node_partition = FastNodePartitioning::initialize_from_partitions(node_to_component);
@@ -295,7 +295,7 @@
 <a href=#295 id=295 data-nosnippet>295</a>) -&gt; PyResult&lt;usize&gt; {
 <a href=#296 id=296 data-nosnippet>296</a>    detach_io(py, || {
 <a href=#297 id=297 data-nosnippet>297</a>        <span class="kw">let </span>(umi_mapping, graph) =
-<a href=#298 id=298 data-nosnippet>298</a>            create_graph_and_umi_mapping_from_parquet_file::&lt;u8&gt;(parquet_file);
+<a href=#298 id=298 data-nosnippet>298</a>            create_graph_and_umi_mapping_from_parquet_file::&lt;usize&gt;(parquet_file);
 <a href=#299 id=299 data-nosnippet>299</a>        checkpoint();
 <a href=#300 id=300 data-nosnippet>300</a>
 <a href=#301 id=301 data-nosnippet>301</a>        <span class="kw">let </span>node_partition =

@@ -6,7 +6,7 @@
 <a href=#6 id=6 data-nosnippet>6</a>//!
 <a href=#7 id=7 data-nosnippet>7</a>
 <a href=#8 id=8 data-nosnippet>8</a></span><span class="kw">use </span><span class="kw">crate</span>::common::constants::MIN_PNA_COMPONENT_SIZE;
-<a href=#9 id=9 data-nosnippet>9</a><span class="kw">use </span><span class="kw">crate</span>::common::{graph::Graph, types::EdgeWeight};
+<a href=#9 id=9 data-nosnippet>9</a><span class="kw">use </span><span class="kw">crate</span>::common::graph::Graph;
 <a href=#10 id=10 data-nosnippet>10</a><span class="kw">use </span>itertools::Itertools;
 <a href=#11 id=11 data-nosnippet>11</a><span class="kw">use </span>rustc_hash::FxHashMap <span class="kw">as </span>HashMap;
 <a href=#12 id=12 data-nosnippet>12</a>
@@ -29,7 +29,7 @@
 <a href=#29 id=29 data-nosnippet>29</a>
 <a href=#30 id=30 data-nosnippet>30</a><span class="kw">impl </span>GraphProperties {
 <a href=#31 id=31 data-nosnippet>31</a>    <span class="doccomment">/// Computes graph properties for the given graph.
-<a href=#32 id=32 data-nosnippet>32</a>    </span><span class="kw">pub fn </span>new&lt;T: EdgeWeight&gt;(graph: <span class="kw-2">&amp;</span>Graph&lt;T&gt;) -&gt; <span class="self">Self </span>{
+<a href=#32 id=32 data-nosnippet>32</a>    </span><span class="kw">pub fn </span>new(graph: <span class="kw-2">&amp;</span>Graph&lt;usize&gt;) -&gt; <span class="self">Self </span>{
 <a href=#33 id=33 data-nosnippet>33</a>        <span class="kw">let </span>node_count = graph.get_num_nodes();
 <a href=#34 id=34 data-nosnippet>34</a>        <span class="kw">let </span>edge_weight_sum = graph.get_total_edge_weight();
 <a href=#35 id=35 data-nosnippet>35</a>
@@ -77,7 +77,7 @@
 <a href=#77 id=77 data-nosnippet>77</a>    </span><span class="kw">fn </span>test_graph_properties_single_component() {
 <a href=#78 id=78 data-nosnippet>78</a>        <span class="comment">// Graph: 0-1-2
 <a href=#79 id=79 data-nosnippet>79</a>        </span><span class="kw">let </span>edges = edges_from_tuples(<span class="macro">vec!</span>[(<span class="number">0</span>, <span class="number">1</span>), (<span class="number">1</span>, <span class="number">2</span>)]);
-<a href=#80 id=80 data-nosnippet>80</a>        <span class="kw">let </span>graph = Graph::&lt;u8&gt;::from_edges(edges.into_iter(), <span class="number">3</span>);
+<a href=#80 id=80 data-nosnippet>80</a>        <span class="kw">let </span>graph = Graph::&lt;usize&gt;::from_edges(edges.into_iter(), <span class="number">3</span>);
 <a href=#81 id=81 data-nosnippet>81</a>        <span class="kw">let </span>props = GraphProperties::new(<span class="kw-2">&amp;</span>graph);
 <a href=#82 id=82 data-nosnippet>82</a>        <span class="macro">assert_eq!</span>(props.node_count, <span class="number">3</span>);
 <a href=#83 id=83 data-nosnippet>83</a>        <span class="macro">assert_eq!</span>(props.edge_weight_sum, <span class="number">2</span>);
@@ -89,7 +89,7 @@
 <a href=#89 id=89 data-nosnippet>89</a>    </span><span class="kw">fn </span>test_graph_properties_multiple_components() {
 <a href=#90 id=90 data-nosnippet>90</a>        <span class="comment">// Graph: 0-1  2 (isolated)
 <a href=#91 id=91 data-nosnippet>91</a>        </span><span class="kw">let </span>edges = edges_from_tuples(<span class="macro">vec!</span>[(<span class="number">0</span>, <span class="number">1</span>)]);
-<a href=#92 id=92 data-nosnippet>92</a>        <span class="kw">let </span>graph = Graph::&lt;u8&gt;::from_edges(edges.into_iter(), <span class="number">3</span>);
+<a href=#92 id=92 data-nosnippet>92</a>        <span class="kw">let </span>graph = Graph::&lt;usize&gt;::from_edges(edges.into_iter(), <span class="number">3</span>);
 <a href=#93 id=93 data-nosnippet>93</a>        <span class="kw">let </span>props = GraphProperties::new(<span class="kw-2">&amp;</span>graph);
 <a href=#94 id=94 data-nosnippet>94</a>        <span class="macro">assert_eq!</span>(props.node_count, <span class="number">3</span>);
 <a href=#95 id=95 data-nosnippet>95</a>        <span class="macro">assert_eq!</span>(props.edge_weight_sum, <span class="number">1</span>);
@@ -101,8 +101,8 @@
 <a href=#101 id=101 data-nosnippet>101</a>    <span class="attr">#[test]
 <a href=#102 id=102 data-nosnippet>102</a>    </span><span class="kw">fn </span>test_graph_properties_all_isolated() {
 <a href=#103 id=103 data-nosnippet>103</a>        <span class="comment">// Graph: 0 1 2 (all isolated)
-<a href=#104 id=104 data-nosnippet>104</a>        </span><span class="kw">let </span>edges: Vec&lt;Edge&lt;u8&gt;&gt; = <span class="macro">vec!</span>[];
-<a href=#105 id=105 data-nosnippet>105</a>        <span class="kw">let </span>graph = Graph::&lt;u8&gt;::from_edges(edges.into_iter(), <span class="number">3</span>);
+<a href=#104 id=104 data-nosnippet>104</a>        </span><span class="kw">let </span>edges: Vec&lt;Edge&lt;usize&gt;&gt; = <span class="macro">vec!</span>[];
+<a href=#105 id=105 data-nosnippet>105</a>        <span class="kw">let </span>graph = Graph::&lt;usize&gt;::from_edges(edges.into_iter(), <span class="number">3</span>);
 <a href=#106 id=106 data-nosnippet>106</a>        <span class="kw">let </span>props = GraphProperties::new(<span class="kw-2">&amp;</span>graph);
 <a href=#107 id=107 data-nosnippet>107</a>        <span class="macro">assert_eq!</span>(props.node_count, <span class="number">3</span>);
 <a href=#108 id=108 data-nosnippet>108</a>        <span class="macro">assert_eq!</span>(props.edge_weight_sum, <span class="number">0</span>);
@@ -114,7 +114,7 @@
 <a href=#114 id=114 data-nosnippet>114</a>    </span><span class="kw">fn </span>test_graph_properties_component_size_distribution() {
 <a href=#115 id=115 data-nosnippet>115</a>        <span class="comment">// Graph: 0-1-2  3 (isolated)  4-5
 <a href=#116 id=116 data-nosnippet>116</a>        </span><span class="kw">let </span>edges = edges_from_tuples(<span class="macro">vec!</span>[(<span class="number">0</span>, <span class="number">1</span>), (<span class="number">1</span>, <span class="number">2</span>), (<span class="number">4</span>, <span class="number">5</span>)]);
-<a href=#117 id=117 data-nosnippet>117</a>        <span class="kw">let </span>graph = Graph::&lt;u8&gt;::from_edges(edges.into_iter(), <span class="number">6</span>);
+<a href=#117 id=117 data-nosnippet>117</a>        <span class="kw">let </span>graph = Graph::&lt;usize&gt;::from_edges(edges.into_iter(), <span class="number">6</span>);
 <a href=#118 id=118 data-nosnippet>118</a>        <span class="kw">let </span>props = GraphProperties::new(<span class="kw-2">&amp;</span>graph);
 <a href=#119 id=119 data-nosnippet>119</a>
 <a href=#120 id=120 data-nosnippet>120</a>        <span class="kw">let </span>expected: HashMap&lt;usize, usize&gt; = [(<span class="number">3</span>, <span class="number">1</span>), (<span class="number">1</span>, <span class="number">1</span>), (<span class="number">2</span>, <span class="number">1</span>)].into_iter().collect();
