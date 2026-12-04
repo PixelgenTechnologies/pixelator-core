@@ -14,7 +14,7 @@ use super::read_layout::{ConjugateSide, Read, RegionLayout, SideBounds, Strand};
 pub use drop_reason::DropReason;
 pub use filters::{DEFAULT_LBS_OVERLAP_MAX_EDITS, FilterConfig};
 pub use lbs_searcher::LbsSearcher;
-pub use row::Row;
+pub use row::{MarkerIdx, Row, Umi};
 
 use filters::{assert_acgtn, avg_phred_below, has_n, umi_base_freq_exceeds};
 
@@ -58,25 +58,25 @@ impl Extractor {
     ///
     /// Paired reads take conjugate A from the start of R1 (forward strand) and
     /// conjugate B from the start of R2 (reverse strand), both by
-    /// [`Extractor::extract_side`]. Single-end reads take the conjugate at the
-    /// read's 5' end the same way and the one at its 3' end by
+    /// [`Extractor::extract_near_side`]. Single-end reads take the conjugate at
+    /// the read's 5' end the same way and the one at its 3' end by
     /// [`Extractor::extract_far_side`], so an indel between the two conjugates
     /// moves neither.
     pub fn extract<R: Record>(&self, read: &Read<'_, R>) -> Result<Row, DropReason> {
         // Matching on `*read` binds the inner `&R`s directly; matching on `read`
-        // would bind `&&R`, which `extract_side` cannot take as a record.
+        // would bind `&&R`, which `extract_near_side` cannot take as a record.
         let ((marker_idx1, umi1), (marker_idx2, umi2)) = match *read {
             Read::SingleForward(r) => (
-                self.extract_side(r, Strand::Forward, ConjugateSide::A)?,
-                self.extract_far_side(r, Strand::Forward, ConjugateSide::B)?,
+                self.extract_near_side(r, Strand::Forward)?,
+                self.extract_far_side(r, Strand::Forward)?,
             ),
             Read::SingleReverse(r) => (
-                self.extract_far_side(r, Strand::Reverse, ConjugateSide::A)?,
-                self.extract_side(r, Strand::Reverse, ConjugateSide::B)?,
+                self.extract_far_side(r, Strand::Reverse)?,
+                self.extract_near_side(r, Strand::Reverse)?,
             ),
             Read::Paired { r1, r2 } => (
-                self.extract_side(r1, Strand::Forward, ConjugateSide::A)?,
-                self.extract_side(r2, Strand::Reverse, ConjugateSide::B)?,
+                self.extract_near_side(r1, Strand::Forward)?,
+                self.extract_near_side(r2, Strand::Reverse)?,
             ),
         };
 
@@ -86,59 +86,6 @@ impl Extractor {
             umi1,
             umi2,
         })
-    }
-
-    /// Extracts one conjugate (marker index + UMI) from `r`, reading its
-    /// `pid`/`umi` regions at `strand`'s fixed bounds and orientation.
-    fn extract_side<Rf: Record>(
-        &self,
-        r: &Rf,
-        strand: Strand,
-        side: ConjugateSide,
-    ) -> Result<(i32, u64), DropReason> {
-        self.extract_at(r, strand, side, self.layout.get(side, strand))
-    }
-
-    /// Extracts the conjugate at a single read's 3' end, measuring its regions
-    /// back from where the amplicon ends instead of forward from the read start.
-    ///
-    /// The amplicon is first assumed to end at its design length (or at the
-    /// read end, for shorter reads), so a read that fixed offsets resolve
-    /// resolves identically. Only if that pid is not matched and the read runs
-    /// at most [`FAR_END_FALLBACK_MAX_TAIL`] bases past the design length is
-    /// the actual read end tried: that is an amplicon lengthened by an
-    /// insertion. If both fail, the first attempt's reason is reported.
-    fn extract_far_side<Rf: Record>(
-        &self,
-        r: &Rf,
-        strand: Strand,
-        side: ConjugateSide,
-    ) -> Result<(i32, u64), DropReason> {
-        let read_len = r.seq().len();
-        let amplicon_len = self.layout.amplicon_len();
-        let ending_at = |end| {
-            let bounds = self
-                .layout
-                .get_ending_at(side, strand, end)
-                .ok_or(DropReason::TooShort)?;
-            self.extract_at(r, strand, side, bounds)
-        };
-
-        let at_design_end = ending_at(read_len.min(amplicon_len));
-        let pid_missed = matches!(
-            at_design_end,
-            Err(DropReason::Pid1NotInPanel
-                | DropReason::Pid2NotInPanel
-                | DropReason::Pid1Ambiguous
-                | DropReason::Pid2Ambiguous)
-        );
-        let short_tail =
-            read_len > amplicon_len && read_len - amplicon_len <= FAR_END_FALLBACK_MAX_TAIL;
-        if pid_missed && short_tail {
-            ending_at(read_len).or(at_design_end)
-        } else {
-            at_design_end
-        }
     }
 
     /// Extracts one conjugate from `r` at the given region `bounds`.
@@ -151,7 +98,7 @@ impl Extractor {
         strand: Strand,
         side: ConjugateSide,
         bounds: SideBounds,
-    ) -> Result<(i32, u64), DropReason> {
+    ) -> Result<(MarkerIdx, Umi), DropReason> {
         // No quality metrics are reported here. This returns at the first problem
         // it finds, so it never sees enough of the read to measure one; that is
         // `QcProfiler`'s job, and it covers the reads dropped here too.
@@ -201,6 +148,59 @@ impl Extractor {
         }
 
         Ok((marker_idx, umi))
+    }
+
+    /// Extracts the conjugate at a read's 5' end (the one
+    /// [`RegionLayout::near_side`] names for `strand`), reading its
+    /// `pid`/`umi` regions at `strand`'s fixed bounds and orientation.
+    fn extract_near_side<Rf: Record>(
+        &self,
+        r: &Rf,
+        strand: Strand,
+    ) -> Result<(MarkerIdx, Umi), DropReason> {
+        let side = RegionLayout::near_side(strand);
+        self.extract_at(r, strand, side, self.layout.get(side, strand))
+    }
+
+    /// Extracts the conjugate at a single read's 3' end (the one
+    /// [`RegionLayout::far_side`] names for `strand`), located back from the
+    /// amplicon end so an indel between the conjugates does not misplace it.
+    ///
+    /// With read length `L` and design amplicon length `M`:
+    ///
+    /// - The amplicon is first taken to end at `min(L, M)`: at `L` for a read
+    ///   shorter than designed (e.g. after a deletion), at `M` when the extra
+    ///   bases are a tail.
+    /// - If that pid is not matched and `0 < L - M <= FAR_END_FALLBACK_MAX_TAIL`,
+    ///   it is retried at `L`, in case an insertion lengthened the amplicon.
+    /// - If both attempts fail, the first attempt's reason is reported.
+    fn extract_far_side<Rf: Record>(
+        &self,
+        r: &Rf,
+        strand: Strand,
+    ) -> Result<(MarkerIdx, Umi), DropReason> {
+        let side = RegionLayout::far_side(strand);
+        let read_len = r.seq().len();
+        let amplicon_len = self.layout.amplicon_len();
+        let try_amplicon_end = |amplicon_end| {
+            let bounds = self
+                .layout
+                .far_bounds(strand, amplicon_end)
+                .ok_or(DropReason::TooShort)?;
+            self.extract_at(r, strand, side, bounds)
+        };
+
+        let first_attempt = try_amplicon_end(read_len.min(amplicon_len));
+        let pid_missed = first_attempt
+            .as_ref()
+            .is_err_and(|reason| reason.is_pid_miss());
+        let short_tail =
+            read_len > amplicon_len && read_len - amplicon_len <= FAR_END_FALLBACK_MAX_TAIL;
+        if pid_missed && short_tail {
+            try_amplicon_end(read_len).or(first_attempt)
+        } else {
+            first_attempt
+        }
     }
 }
 

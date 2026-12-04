@@ -24,15 +24,19 @@ impl SideBounds {
         self.pid.0.min(self.umi.0)
     }
 
-    /// These bounds moved by `end - amplicon_len`, i.e. re-measured from an
-    /// amplicon that ends at read position `end`. Callers ensure `end` is
-    /// large enough that no region moves before the read start.
-    fn ending_at(&self, amplicon_len: usize, end: usize) -> Self {
-        let shift = |(s, e): (usize, usize)| (s + end - amplicon_len, e + end - amplicon_len);
-        Self {
-            pid: shift(self.pid),
-            umi: shift(self.umi),
-        }
+    /// These bounds moved by `amplicon_end - amplicon_len`. `None` if that would
+    /// move a region before the read start.
+    fn shifted_to_amplicon_end(&self, amplicon_len: usize, amplicon_end: usize) -> Option<Self> {
+        let shift = |(s, e): (usize, usize)| {
+            Some((
+                (s + amplicon_end).checked_sub(amplicon_len)?,
+                (e + amplicon_end).checked_sub(amplicon_len)?,
+            ))
+        };
+        Some(Self {
+            pid: shift(self.pid)?,
+            umi: shift(self.umi)?,
+        })
     }
 }
 
@@ -51,9 +55,6 @@ impl SideBounds {
 pub(crate) struct RegionLayout {
     bounds: [[SideBounds; 2]; 2],
     amplicon_len: usize,
-    /// Per strand: the shortest read whose two conjugates' regions fit without
-    /// overlapping when one is read from each end.
-    min_single_read_len: [usize; 2],
 }
 
 impl RegionLayout {
@@ -92,21 +93,15 @@ impl RegionLayout {
             .forward_bounds("amplicon")
             .map(|(_, end)| end)
             .expect("amplicon region in assay");
-        let mut min_single_read_len = [0; 2];
-        for strand in [Strand::Forward, Strand::Reverse] {
-            let near = bounds[Self::near_side(strand) as usize][strand as usize];
-            let far = bounds[Self::far_side(strand) as usize][strand as usize];
-            min_single_read_len[strand as usize] = near.end() + amplicon_len - far.start();
-        }
 
         Self {
             bounds,
             amplicon_len,
-            min_single_read_len,
         }
     }
 
-    /// The conjugate at the 5' end of a single read of orientation `strand`.
+    /// The conjugate at the 5' end of a read of orientation `strand`: the start
+    /// of a paired read or the near end of a single one.
     pub(crate) fn near_side(strand: Strand) -> ConjugateSide {
         match strand {
             Strand::Forward => ConjugateSide::A,
@@ -132,21 +127,19 @@ impl RegionLayout {
         self.bounds[side as usize][strand as usize]
     }
 
-    /// Offsets of `side`'s regions in a single read of orientation `strand`
-    /// whose amplicon ends at position `end` instead of at its design length.
+    /// Locates the far conjugate (see [`RegionLayout::far_side`]) in a read of
+    /// orientation `strand`, assuming the amplicon ends at read position
+    /// `amplicon_end`. Offsets are from the read start, as in [`RegionLayout::get`].
     ///
-    /// Meant for the conjugate at the read's 3' end (see
-    /// [`RegionLayout::far_side`]), which an indel between the conjugates
-    /// shifts relative to the read start but not relative to the amplicon end.
-    /// Returns `None` if `end` is too short for both conjugates to fit.
-    pub(crate) fn get_ending_at(
-        &self,
-        side: ConjugateSide,
-        strand: Strand,
-        end: usize,
-    ) -> Option<SideBounds> {
-        (end >= self.min_single_read_len[strand as usize])
-            .then(|| self.get(side, strand).ending_at(self.amplicon_len, end))
+    /// `None` if `amplicon_end` leaves no room for both conjugates, i.e. the read
+    /// is too short. `amplicon_end` is not checked against the read length, so the
+    /// caller's slicing must reject bounds past the read end.
+    pub(crate) fn far_bounds(&self, strand: Strand, amplicon_end: usize) -> Option<SideBounds> {
+        let near = self.get(Self::near_side(strand), strand);
+        let far = self
+            .get(Self::far_side(strand), strand)
+            .shifted_to_amplicon_end(self.amplicon_len, amplicon_end)?;
+        (far.start() >= near.end()).then_some(far)
     }
 }
 
@@ -199,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn min_single_read_len_fits_one_pid_and_umi_per_end() {
+    fn far_bounds_need_room_for_one_pid_and_umi_per_end() {
         let assay = proxiome_v2_assay();
         let layout = RegionLayout::new(&assay);
         let (pid_start, pid_end) = assay.forward_bounds("pid-1").expect("pid-1 bounds");
@@ -207,20 +200,15 @@ mod tests {
         let per_side = (pid_end - pid_start) + (umi_end - umi_start);
 
         for strand in [Strand::Forward, Strand::Reverse] {
-            let far = RegionLayout::far_side(strand);
-            assert!(
-                layout
-                    .get_ending_at(far, strand, 2 * per_side - 1)
-                    .is_none()
-            );
-            assert!(layout.get_ending_at(far, strand, 2 * per_side).is_some());
+            assert!(layout.far_bounds(strand, 2 * per_side - 1).is_none());
+            assert!(layout.far_bounds(strand, 2 * per_side).is_some());
         }
     }
 
     /// At the design length the end-anchored offsets are the fixed ones, and
     /// any other end moves both regions by the same amount.
     #[test]
-    fn ending_at_shifts_far_side_with_the_amplicon_end() {
+    fn far_bounds_shift_with_the_amplicon_end() {
         let assay = proxiome_v2_assay();
         let layout = RegionLayout::new(&assay);
         let amplicon_len = layout.amplicon_len();
@@ -230,13 +218,13 @@ mod tests {
             let fixed = layout.get(far, strand);
 
             let at_design = layout
-                .get_ending_at(far, strand, amplicon_len)
+                .far_bounds(strand, amplicon_len)
                 .expect("design length fits");
             assert_eq!(at_design.pid, fixed.pid);
             assert_eq!(at_design.umi, fixed.umi);
 
             let shorter = layout
-                .get_ending_at(far, strand, amplicon_len - 3)
+                .far_bounds(strand, amplicon_len - 3)
                 .expect("3 bases short still fits");
             assert_eq!(shorter.pid, (fixed.pid.0 - 3, fixed.pid.1 - 3));
             assert_eq!(shorter.umi, (fixed.umi.0 - 3, fixed.umi.1 - 3));
