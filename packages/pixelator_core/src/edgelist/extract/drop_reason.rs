@@ -63,6 +63,23 @@ impl DropReason {
             DropReason::LbsOverlap => "lbs_overlap",
         }
     }
+
+    /// Whether a conjugate's pid was read but not resolved to a single panel
+    /// marker, whether it matched none or several.
+    pub fn is_pid_miss(self) -> bool {
+        // No wildcard arm, so a new variant must be classified here.
+        match self {
+            DropReason::Pid1NotInPanel
+            | DropReason::Pid2NotInPanel
+            | DropReason::Pid1Ambiguous
+            | DropReason::Pid2Ambiguous => true,
+            DropReason::HasN
+            | DropReason::TooShort
+            | DropReason::LowQuality
+            | DropReason::LowComplexity
+            | DropReason::LbsOverlap => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -87,6 +104,24 @@ mod tests {
             };
             assert_eq!(reason.as_str(), expected);
         }
+    }
+
+    #[test]
+    fn pid_misses_are_the_unresolved_pid_reasons() {
+        let misses: Vec<_> = DropReason::ALL
+            .into_iter()
+            .filter(|r| r.is_pid_miss())
+            .collect();
+
+        assert_eq!(
+            misses,
+            [
+                DropReason::Pid1NotInPanel,
+                DropReason::Pid2NotInPanel,
+                DropReason::Pid1Ambiguous,
+                DropReason::Pid2Ambiguous,
+            ]
+        );
     }
 
     #[test]
