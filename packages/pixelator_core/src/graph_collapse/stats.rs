@@ -24,8 +24,9 @@ pub struct CollapseStats {
     pub nodes_considered: usize,
     /// Kept matches by graph hops from the node to its match.
     pub bfs_distance_distribution: Vec<usize>,
-    /// Kept matches by Hamming distance between the node's UMI and its match's.
-    pub hamming_distance_distribution: Vec<usize>,
+    /// Kept matches by distance between the node's UMI and its match's, measured
+    /// with the [`DistanceMetric`](super::DistanceMetric) the search used.
+    pub umi_distance_distribution: Vec<usize>,
 }
 
 impl AddAssign for CollapseStats {
@@ -38,8 +39,8 @@ impl AddAssign for CollapseStats {
             other.bfs_distance_distribution,
         );
         add_counts(
-            &mut self.hamming_distance_distribution,
-            other.hamming_distance_distribution,
+            &mut self.umi_distance_distribution,
+            other.umi_distance_distribution,
         );
     }
 }
@@ -55,8 +56,8 @@ fn add_counts(counts: &mut Vec<usize>, other: Vec<usize>) {
 }
 
 impl CollapseStats {
-    /// Records one kept match, `bfs_dist` hops away and `hamming_dist` symbols apart.
-    pub fn add_target_stats(&mut self, bfs_dist: usize, hamming_dist: usize) {
+    /// Records one kept match, `bfs_dist` hops away and `umi_dist` symbols apart.
+    pub fn add_target_stats(&mut self, bfs_dist: usize, umi_dist: usize) {
         self.targets_found += 1;
 
         if self.bfs_distance_distribution.len() < bfs_dist + 1 {
@@ -64,11 +65,10 @@ impl CollapseStats {
         }
         self.bfs_distance_distribution[bfs_dist] += 1;
 
-        if self.hamming_distance_distribution.len() < hamming_dist + 1 {
-            self.hamming_distance_distribution
-                .resize(hamming_dist + 1, 0);
+        if self.umi_distance_distribution.len() < umi_dist + 1 {
+            self.umi_distance_distribution.resize(umi_dist + 1, 0);
         }
-        self.hamming_distance_distribution[hamming_dist] += 1;
+        self.umi_distance_distribution[umi_dist] += 1;
     }
 
     /// Adds `n_considered_nodes` to the count of nodes that were searched.
@@ -92,10 +92,10 @@ impl CollapseStats {
             .collect()
     }
 
-    /// `(distance, matches)` pairs in ascending distance order, for Hamming
+    /// `(distance, matches)` pairs in ascending distance order, for UMI
     /// distances that occurred at least once.
-    pub fn hamming_distance_counts(&self) -> Vec<(usize, usize)> {
-        self.hamming_distance_distribution
+    pub fn umi_distance_counts(&self) -> Vec<(usize, usize)> {
+        self.umi_distance_distribution
             .iter()
             .copied()
             .enumerate()
@@ -116,7 +116,7 @@ mod tests {
         assert_eq!(stats.targets_found, 0);
         assert_eq!(stats.nodes_considered, 0);
         assert!(stats.bfs_distance_counts().is_empty());
-        assert!(stats.hamming_distance_counts().is_empty());
+        assert!(stats.umi_distance_counts().is_empty());
     }
 
     #[test]
@@ -128,7 +128,7 @@ mod tests {
 
         assert_eq!(stats.targets_found, 3);
         assert_eq!(stats.bfs_distance_counts(), [(2, 2), (4, 1)]);
-        assert_eq!(stats.hamming_distance_counts(), [(1, 2), (2, 1)]);
+        assert_eq!(stats.umi_distance_counts(), [(1, 2), (2, 1)]);
     }
 
     /// The vectors are indexed by distance, so the unused slots below the
@@ -139,7 +139,7 @@ mod tests {
         stats.add_target_stats(6, 3);
 
         assert_eq!(stats.bfs_distance_counts(), [(6, 1)]);
-        assert_eq!(stats.hamming_distance_counts(), [(3, 1)]);
+        assert_eq!(stats.umi_distance_counts(), [(3, 1)]);
     }
 
     #[test]
@@ -149,7 +149,7 @@ mod tests {
         stats.add_target_stats(2, 1);
 
         assert_eq!(stats.bfs_distance_counts(), [(2, 1), (6, 1)]);
-        assert_eq!(stats.hamming_distance_counts(), [(1, 1), (3, 1)]);
+        assert_eq!(stats.umi_distance_counts(), [(1, 1), (3, 1)]);
     }
 
     #[test]
@@ -184,7 +184,7 @@ mod tests {
         assert_eq!(total.nodes_considered, 7);
         assert_eq!(total.targets_found, 3);
         assert_eq!(total.bfs_distance_counts(), [(2, 2), (4, 1)]);
-        assert_eq!(total.hamming_distance_counts(), [(1, 2), (2, 1)]);
+        assert_eq!(total.umi_distance_counts(), [(1, 2), (2, 1)]);
     }
 
     /// The shorter side must not truncate the longer one.
@@ -198,7 +198,7 @@ mod tests {
         total += other;
 
         assert_eq!(total.bfs_distance_counts(), [(2, 1), (4, 1)]);
-        assert_eq!(total.hamming_distance_counts(), [(1, 1), (3, 1)]);
+        assert_eq!(total.umi_distance_counts(), [(1, 1), (3, 1)]);
     }
 
     #[test]
@@ -213,6 +213,6 @@ mod tests {
         assert_eq!(total.nodes_considered, 4);
         assert_eq!(total.targets_found, 1);
         assert_eq!(total.bfs_distance_counts(), [(2, 1)]);
-        assert_eq!(total.hamming_distance_counts(), [(1, 1)]);
+        assert_eq!(total.umi_distance_counts(), [(1, 1)]);
     }
 }

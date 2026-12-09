@@ -9,8 +9,37 @@ use crate::common::graph::Graph;
 use crate::common::node_indexing::UmiToNodeIndexMapping;
 use crate::common::types::{EdgeWeight, NodeIdx, UMI};
 
-use crate::common::distances::{hamming_distance_2bit, within_hamming_distance};
+use crate::common::distances::{hamming_distance_within, levenshtein_distance_within};
 pub use stats::CollapseStats;
+
+/// How close a candidate's UMI must be to the investigated node's UMI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DistanceMetric {
+    /// At most this many substitutions.
+    Hamming(u8),
+    /// At most this many edits: substitutions, insertions and deletions.
+    ///
+    /// A UMI read with an indel inside its fixed-length window has the bases
+    /// after the indel shifted by one, so it is many substitutions from the
+    /// true UMI but two edits away. UMIs compared must have the same length.
+    ///
+    /// For UMIs of the same length, one edit can only be a substitution, so
+    /// [`levenshtein_distance_within`] checks a bound of 0 or 1 as Hamming
+    /// distance, with the same result.
+    Levenshtein(u8),
+}
+
+impl DistanceMetric {
+    /// The distance between `a` and `b` when it is within the metric's bound,
+    /// or `None` when it is not.
+    pub fn distance_within(self, a: u64, b: u64) -> Option<usize> {
+        let distance = match self {
+            DistanceMetric::Hamming(threshold) => hamming_distance_within(a, b, threshold),
+            DistanceMetric::Levenshtein(threshold) => levenshtein_distance_within(a, b, threshold),
+        };
+        distance.map(usize::from)
+    }
+}
 
 /// Finds low-degree nodes that look like sequencing errors of a nearby UMI,
 /// and the UMI each should be corrected to.
@@ -18,8 +47,8 @@ pub use stats::CollapseStats;
 /// A sequencing error in a UMI creates a new node with few edges. A node is
 /// investigated when its degree is at most `max_degree`. It is treated as an
 /// error when some node at a positive even distance of at most `bfs_threshold`
-/// hops has a UMI within `hamming_threshold` symbols of its own. Even distance
-/// keeps the candidate on the investigated node's side of the bipartite graph.
+/// hops has a UMI within `metric` of its own. Even distance keeps the
+/// candidate on the investigated node's side of the bipartite graph.
 /// `max_degree` of 1 investigates only leaves.
 ///
 /// The first element of the result maps each collapsed UMI to its corrected
@@ -33,6 +62,9 @@ pub use stats::CollapseStats;
 ///   close a loop is not counted.
 /// - Each distance is that of the match as found, so `A -> B -> H` records the
 ///   distances of `A -> B` and `B -> H`, not of the flattened `A -> H`.
+/// - The UMI distance is measured with `metric`, so it is an edit distance
+///   for [`DistanceMetric::Levenshtein`]. For a match made of substitutions
+///   only, it equals the Hamming distance.
 ///
 /// `total_components` is left at 0. The graph is not known to be one
 /// component, so the caller counts components and adds them with
@@ -41,7 +73,7 @@ pub fn graph_collapse<T>(
     graph: &Graph<T>,
     umi_mapping: &UmiToNodeIndexMapping,
     bfs_threshold: usize,
-    hamming_threshold: u8,
+    metric: DistanceMetric,
     max_degree: usize,
 ) -> (HashMap<UMI, UMI>, CollapseStats)
 where
@@ -59,21 +91,15 @@ where
         .map_init(
             || (VecDeque::new(), HashSet::default()),
             |scratch, node| {
-                find_collapse_target(
-                    graph,
-                    umi_mapping,
-                    node,
-                    bfs_threshold,
-                    hamming_threshold,
-                    scratch,
+                find_collapse_target(graph, umi_mapping, node, bfs_threshold, metric, scratch).map(
+                    |(umi, depth, umi_dist)| {
+                        (
+                            umi_mapping.map_node_index_to_umi(node),
+                            umi,
+                            (depth, umi_dist),
+                        )
+                    },
                 )
-                .map(|(umi, depth, hamming_dist)| {
-                    (
-                        umi_mapping.map_node_index_to_umi(node),
-                        umi,
-                        (depth, hamming_dist),
-                    )
-                })
             },
         )
         .flatten()
@@ -90,11 +116,11 @@ where
     );
 
     let mut targets: HashMap<UMI, UMI> = HashMap::default();
-    for (original, target, (bfs_dist, hamming_dist)) in matches {
+    for (original, target, (bfs_dist, umi_dist)) in matches {
         // Skip the match if adding `original -> target` would create a loop.
         if end_of_chain(&mut targets, target) != original {
             targets.insert(original, target);
-            stats.add_target_stats(bfs_dist, hamming_dist);
+            stats.add_target_stats(bfs_dist, umi_dist);
         }
     }
 
@@ -123,82 +149,68 @@ fn end_of_chain(targets: &mut HashMap<UMI, UMI>, start: UMI) -> UMI {
 /// Finds the nearest UMI that `node` could be a misread of, or `None` when the
 /// bounded search finds none.
 ///
-/// On a match, returns `(umi, hops, hamming)`: the UMI, the number of graph
-/// hops from `node` to it, and the Hamming distance between the two UMIs.
+/// On a match, returns `(umi, hops, distance)`: the UMI, the number of graph
+/// hops from `node` to it, and the distance between the two UMIs under `metric`.
 pub fn find_collapse_target<T>(
     graph: &Graph<T>,
     umi_mapping: &UmiToNodeIndexMapping,
     node: NodeIdx,
     bfs_threshold: usize,
-    hamming_threshold: u8,
+    metric: DistanceMetric,
     scratch: &mut (VecDeque<(NodeIdx, usize)>, HashSet<NodeIdx>),
 ) -> Option<(UMI, usize, usize)>
 where
     T: EdgeWeight,
 {
-    let node_umi = umi_mapping.map_node_index_to_umi(node);
-    graph
-        .bounded_even_breadth_first_search_iter(node, Some(bfs_threshold), scratch)
-        .map(|(node_id, depth)| (umi_mapping.map_node_index_to_umi(node_id), depth))
-        .find(|&(umi, _)| within_hamming_distance(node_umi as u64, umi as u64, hamming_threshold))
-        .map(|(umi, depth)| {
-            (
-                umi,
-                depth,
-                hamming_distance_2bit(node_umi as u64, umi as u64) as usize,
-            )
-        })
+    let node_umi = umi_mapping.map_node_index_to_umi(node) as u64;
+    bounded_even_breadth_first_search_iter(graph, node, Some(bfs_threshold), scratch).find_map(
+        |(node_id, depth)| {
+            let umi = umi_mapping.map_node_index_to_umi(node_id);
+            metric
+                .distance_within(node_umi, umi as u64)
+                .map(|distance| (umi, depth, distance))
+        },
+    )
 }
 
-pub trait GraphCollapseExt<T: EdgeWeight> {
-    /// Yields each node at a positive even distance from `start_node` as
-    /// `(node, hops)`, nearest first.
-    ///
-    /// `scratch` holds the queue and visited set, so callers can reuse their
-    /// allocations across searches. It is cleared on entry.
-    fn bounded_even_breadth_first_search_iter<'a>(
-        &'a self,
-        start_node: NodeIdx,
-        bound: Option<usize>,
-        scratch: &'a mut (VecDeque<(NodeIdx, usize)>, HashSet<NodeIdx>),
-    ) -> impl Iterator<Item = (NodeIdx, usize)> + 'a;
-}
+/// Yields each node at a positive even distance from `start_node` as
+/// `(node, hops)`, nearest first.
+///
+/// `scratch` holds the queue and visited set, so callers can reuse their
+/// allocations across searches. It is cleared on entry.
+pub fn bounded_even_breadth_first_search_iter<'a, T: EdgeWeight>(
+    graph: &'a Graph<T>,
+    start_node: NodeIdx,
+    bound: Option<usize>,
+    scratch: &'a mut (VecDeque<(NodeIdx, usize)>, HashSet<NodeIdx>),
+) -> impl Iterator<Item = (NodeIdx, usize)> + 'a {
+    let (node_queue, visited) = scratch;
+    node_queue.clear();
+    visited.clear();
+    node_queue.push_back((start_node, 0));
 
-impl<T: EdgeWeight> GraphCollapseExt<T> for Graph<T> {
-    fn bounded_even_breadth_first_search_iter<'a>(
-        &'a self,
-        start_node: NodeIdx,
-        bound: Option<usize>,
-        scratch: &'a mut (VecDeque<(NodeIdx, usize)>, HashSet<NodeIdx>),
-    ) -> impl Iterator<Item = (NodeIdx, usize)> + 'a {
-        let (node_queue, visited) = scratch;
-        node_queue.clear();
-        visited.clear();
-        node_queue.push_back((start_node, 0));
+    iter::from_fn(move || {
+        while let Some((node, d)) = node_queue.pop_front() {
+            if visited.contains(&node) {
+                continue;
+            }
+            visited.insert(node);
 
-        iter::from_fn(move || {
-            while let Some((node, d)) = node_queue.pop_front() {
-                if visited.contains(&node) {
-                    continue;
-                }
-                visited.insert(node);
-
-                if bound.is_none_or(|bound| d < bound) {
-                    for neighbor in self.neighbors_iter(node) {
-                        if visited.contains(&neighbor) {
-                            continue;
-                        }
-                        node_queue.push_back((neighbor, d + 1));
+            if bound.is_none_or(|bound| d < bound) {
+                for neighbor in graph.neighbors_iter(node) {
+                    if visited.contains(&neighbor) {
+                        continue;
                     }
-                }
-
-                if d > 0 && d % 2 == 0 {
-                    return Some((node, d));
+                    node_queue.push_back((neighbor, d + 1));
                 }
             }
-            None
-        })
-    }
+
+            if d > 0 && d % 2 == 0 {
+                return Some((node, d));
+            }
+        }
+        None
+    })
 }
 
 #[cfg(test)]
@@ -208,6 +220,9 @@ mod tests {
 
     use super::*;
     use crate::encoding::encode_dna_2bit;
+
+    /// The default metric.
+    const LEVENSHTEIN_2: DistanceMetric = DistanceMetric::Levenshtein(2);
 
     fn graph_from(edges: &[(NodeIdx, NodeIdx)], num_nodes: usize) -> Graph<u8> {
         Graph::<u8>::from_edges(edges_from_tuples(edges.iter().copied()), num_nodes)
@@ -231,9 +246,9 @@ mod tests {
         // 0-1-2-3-4-5    6 (other component)
         let graph = graph_from(&[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)], 7);
 
-        let found: Vec<_> = graph
-            .bounded_even_breadth_first_search_iter(0, None, &mut Default::default())
-            .collect();
+        let found: Vec<_> =
+            bounded_even_breadth_first_search_iter(&graph, 0, None, &mut Default::default())
+                .collect();
 
         // 2 and 4 are two and four hops away. The start, the odd-distance nodes,
         // and the other component stay out of the result.
@@ -248,9 +263,9 @@ mod tests {
         // +-----+
         let graph = graph_from(&[(0, 1), (1, 2), (2, 3), (0, 3)], 4);
 
-        let found: Vec<_> = graph
-            .bounded_even_breadth_first_search_iter(0, None, &mut Default::default())
-            .collect();
+        let found: Vec<_> =
+            bounded_even_breadth_first_search_iter(&graph, 0, None, &mut Default::default())
+                .collect();
 
         assert_eq!(found, vec![(2, 2)]);
     }
@@ -261,22 +276,19 @@ mod tests {
         let graph = graph_from(&[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)], 6);
 
         assert_eq!(
-            graph
-                .bounded_even_breadth_first_search_iter(0, Some(0), &mut Default::default())
+            bounded_even_breadth_first_search_iter(&graph, 0, Some(0), &mut Default::default())
                 .collect::<Vec<_>>(),
             Vec::<(NodeIdx, usize)>::new()
         );
 
         assert_eq!(
-            graph
-                .bounded_even_breadth_first_search_iter(0, Some(2), &mut Default::default())
+            bounded_even_breadth_first_search_iter(&graph, 0, Some(2), &mut Default::default())
                 .collect::<Vec<_>>(),
             vec![(2, 2)]
         );
 
         assert_eq!(
-            graph
-                .bounded_even_breadth_first_search_iter(0, Some(4), &mut Default::default())
+            bounded_even_breadth_first_search_iter(&graph, 0, Some(4), &mut Default::default())
                 .collect::<Vec<_>>(),
             vec![(2, 2), (4, 4)]
         );
@@ -289,14 +301,11 @@ mod tests {
         let mut scratch = Default::default();
 
         // Stop after the first node, leaving 0, 1 and 2 visited and 3 queued.
-        let first = graph
-            .bounded_even_breadth_first_search_iter(0, None, &mut scratch)
-            .next();
+        let first = bounded_even_breadth_first_search_iter(&graph, 0, None, &mut scratch).next();
         assert_eq!(first, Some((2, 2)));
 
-        let found: Vec<_> = graph
-            .bounded_even_breadth_first_search_iter(5, None, &mut scratch)
-            .collect();
+        let found: Vec<_> =
+            bounded_even_breadth_first_search_iter(&graph, 5, None, &mut scratch).collect();
         assert_eq!(found, vec![(3, 2), (1, 4)]);
     }
 
@@ -324,7 +333,7 @@ mod tests {
         let mapping = UmiToNodeIndexMapping::from_umi_pairs(umi_edges);
         let graph = graph_from(&umi_edges, mapping.get_num_of_nodes());
 
-        let (targets, stats) = graph_collapse(&graph, &mapping, 2, 1, 1);
+        let (targets, stats) = graph_collapse(&graph, &mapping, 2, LEVENSHTEIN_2, 1);
 
         assert!(
             !collapse_pairs_have_a_cycle(&targets),
@@ -336,8 +345,15 @@ mod tests {
         assert_eq!(stats.nodes_considered, 3);
         assert_eq!(stats.targets_found, 2);
         assert_eq!(stats.bfs_distance_counts(), [(2, 2)]);
-        assert_eq!(stats.hamming_distance_counts(), [(1, 2)]);
+        assert_eq!(stats.umi_distance_counts(), [(1, 2)]);
     }
+
+    /// UMIs for the chain tests. Each is two substitutions from the next, and
+    /// at least four edits from any later one: every edit changes the count
+    /// of `C` by at most one.
+    const CHAIN: [&[u8]; 4] = [b"AAAAAAAA", b"CCAAAAAA", b"CCCCAAAA", b"CCCCCCAA"];
+    const HUB: &[u8] = b"GGGGGGGG";
+    const TAIL: &[u8] = b"TTTTTTTT";
 
     #[test]
     fn chain_collapses_onto_its_final_node() {
@@ -345,20 +361,16 @@ mod tests {
         //      |
         //      B
         //
-        // A is one symbol from B and two from H, so with threshold 1 it matches B
-        // and skips H. B is one symbol from H and matches H. The chain A -> B -> H
-        // must come out already flattened, with both leaves naming H.
-        let umi = |seq: &[u8]| encode_dna_2bit(seq) as UMI;
-        let umi_m = umi(b"GGGG");
-        let umi_h = umi(b"CCAA");
-        let umi_a = umi(b"AAAA");
-        let umi_b = umi(b"CAAA");
-        let umi_n = umi(b"TTTT");
+        // A is two edits from B and four from H, so it matches B and skips H.
+        // B is two edits from H and matches H. The chain A -> B -> H must come
+        // out already flattened, with both leaves naming H.
+        let [umi_h, umi_b, umi_a, _] = CHAIN.map(umi);
+        let umi_m = umi(HUB);
         let umi_edges = [
             (umi_m, umi_h),
             (umi_m, umi_a),
             (umi_m, umi_b),
-            (umi_h, umi_n),
+            (umi_h, umi(TAIL)),
         ];
         let mapping = UmiToNodeIndexMapping::from_umi_pairs(umi_edges);
         let graph = Graph::<u8>::from_edges(
@@ -366,44 +378,50 @@ mod tests {
             mapping.get_num_of_nodes(),
         );
 
-        let (targets, stats) = graph_collapse(&graph, &mapping, 2, 1, 1);
+        let (targets, stats) = graph_collapse(&graph, &mapping, 2, LEVENSHTEIN_2, 1);
 
         assert_eq!(
             targets,
             HashMap::from_iter([(umi_a, umi_h), (umi_b, umi_h)])
         );
         // The leaves are A, B and N. N has no match. The recorded matches are
-        // `A -> B` and `B -> H`, both two hops and one symbol apart. The
-        // flattened `A -> H` is two symbols apart and is not what is counted.
+        // `A -> B` and `B -> H`, both two hops and two edits apart. The
+        // flattened `A -> H` is four edits apart and is not what is counted.
         assert_eq!(stats.nodes_considered, 3);
         assert_eq!(stats.targets_found, 2);
         assert_eq!(stats.bfs_distance_counts(), [(2, 2)]);
-        assert_eq!(stats.hamming_distance_counts(), [(1, 2)]);
+        assert_eq!(stats.umi_distance_counts(), [(2, 2)]);
+    }
+
+    /// The star of [`CHAIN`] UMIs around [`HUB`], with H also linked to [`TAIL`].
+    ///
+    /// ```text
+    ///      A
+    ///      |
+    /// B -- M -- C
+    ///      |
+    ///      H -- N
+    /// ```
+    fn chain_of_three_graph() -> (Graph<u8>, UmiToNodeIndexMapping, [UMI; 4]) {
+        let umis @ [umi_h, umi_c, umi_b, umi_a] = CHAIN.map(umi);
+        let umi_m = umi(HUB);
+        let (graph, mapping) = mapped_graph(&[
+            (umi_m, umi_h),
+            (umi_m, umi_c),
+            (umi_m, umi_a),
+            (umi_m, umi_b),
+            (umi_h, umi(TAIL)),
+        ]);
+        (graph, mapping, umis)
     }
 
     #[test]
     fn chain_of_three_leaves_collapses_onto_the_final_node() {
-        //      A
-        //      |
-        // B -- M -- C
-        //      |
-        //      H -- N
-        //
-        // With threshold 1 the raw matches are A -> B -> C -> H: each leaf is one
-        // symbol from the next node and two from the one after. H is not a leaf.
-        let umi_h = umi(b"AAAA");
-        let umi_c = umi(b"CAAA");
-        let umi_b = umi(b"CCAA");
-        let umi_a = umi(b"CCCA");
-        let (graph, mapping) = mapped_graph(&[
-            (umi(b"GGGG"), umi_h),
-            (umi(b"GGGG"), umi_c),
-            (umi(b"GGGG"), umi_a),
-            (umi(b"GGGG"), umi_b),
-            (umi_h, umi(b"TTTT")),
-        ]);
+        // The raw matches are A -> B -> C -> H: each leaf is two edits from the
+        // next node and at least four from the ones after. H is not a leaf.
+        let (graph, mapping, [umi_h, umi_c, umi_b, umi_a]) = chain_of_three_graph();
 
-        let (targets, stats) = graph_collapse(&graph, &mapping, 2, 1, 1);
+        let (targets, stats) = graph_collapse(&graph, &mapping, 2, LEVENSHTEIN_2, 1);
 
         assert_eq!(
             targets,
@@ -413,52 +431,44 @@ mod tests {
         assert_eq!(stats.nodes_considered, 4);
         assert_eq!(stats.targets_found, 3);
         assert_eq!(stats.bfs_distance_counts(), [(2, 3)]);
-        assert_eq!(stats.hamming_distance_counts(), [(1, 3)]);
+        assert_eq!(stats.umi_distance_counts(), [(2, 3)]);
     }
 
     #[test]
     fn degree_above_max_degree_is_not_investigated() {
-        // D has degree 2 and S has degree 3. They share the neighbor GGGG, so S is
-        // two hops from D, and their UMIs are one symbol apart. No other pair of
-        // nodes on the same side is within one symbol.
+        // D has degree 2 and S has degree 3. They share the neighbor GGGGGGGG,
+        // so S is two hops from D, and their UMIs are two edits apart. No other
+        // pair of nodes on the same side within two hops is within two edits.
         //
         // With max_degree 1, D is not searched and nothing collapses. With
         // max_degree 2, D is searched and collapses onto S. S has degree 3, so it
         // is never searched itself.
-        let umi_d = umi(b"AAAA");
-        let umi_s = umi(b"CAAA");
+        let umi_d = umi(b"AAAAAAAA");
+        let umi_s = umi(b"CCAAAAAA");
         let (graph, mapping) = mapped_graph(&[
-            (umi_d, umi(b"GGGG")),
-            (umi_d, umi(b"TTTT")),
-            (umi_s, umi(b"GGGG")),
-            (umi_s, umi(b"CCCC")),
-            (umi_s, umi(b"ATAT")),
+            (umi_d, umi(b"GGGGGGGG")),
+            (umi_d, umi(b"TTTTTTTT")),
+            (umi_s, umi(b"GGGGGGGG")),
+            (umi_s, umi(b"CCCCCCCC")),
+            (umi_s, umi(b"ATATATAT")),
         ]);
 
-        let (targets, stats) = graph_collapse(&graph, &mapping, 2, 1, 1);
+        let (targets, stats) = graph_collapse(&graph, &mapping, 2, LEVENSHTEIN_2, 1);
         assert!(targets.is_empty());
         // Only the three leaves are investigated, and none finds a match.
         assert_eq!(stats.nodes_considered, 3);
         assert_eq!(stats.targets_found, 0);
 
-        let (targets, stats) = graph_collapse(&graph, &mapping, 2, 1, 2);
+        let (targets, stats) = graph_collapse(&graph, &mapping, 2, LEVENSHTEIN_2, 2);
         assert_eq!(targets, HashMap::from_iter([(umi_d, umi_s)]));
-        // D and GGGG join the three leaves. D alone finds a match.
+        // D and GGGGGGGG join the three leaves. D alone finds a match.
         assert_eq!(stats.nodes_considered, 5);
         assert_eq!(stats.targets_found, 1);
     }
 
     #[test]
     fn raising_max_degree_can_flip_the_end_of_a_chain() {
-        // Same graph as `chain_of_three_leaves_collapses_onto_the_final_node`:
-        //
-        //      A
-        //      |
-        // B -- M -- C
-        //      |
-        //      H -- N
-        //
-        // UMIs of A, B, C and H are each one symbol from the next one in that order.
+        // Same graph as `chain_of_three_leaves_collapses_onto_the_final_node`.
         //
         // With max_degree 1, only the leaves are searched. H has degree 2, so it
         // is not, and the chain ends at H.
@@ -467,19 +477,9 @@ mod tests {
         // raw matches contain both H -> C and C -> H. Matches are applied in
         // UMI order and H comes first, so H -> C is kept and C -> H is dropped
         // because it would close a loop. The chain now ends at C.
-        let umi_h = umi(b"AAAA");
-        let umi_c = umi(b"CAAA");
-        let umi_b = umi(b"CCAA");
-        let umi_a = umi(b"CCCA");
-        let (graph, mapping) = mapped_graph(&[
-            (umi(b"GGGG"), umi_h),
-            (umi(b"GGGG"), umi_c),
-            (umi(b"GGGG"), umi_a),
-            (umi(b"GGGG"), umi_b),
-            (umi_h, umi(b"TTTT")),
-        ]);
+        let (graph, mapping, [umi_h, umi_c, umi_b, umi_a]) = chain_of_three_graph();
 
-        let (targets, stats) = graph_collapse(&graph, &mapping, 2, 1, 2);
+        let (targets, stats) = graph_collapse(&graph, &mapping, 2, LEVENSHTEIN_2, 2);
 
         assert_eq!(
             targets,
@@ -493,57 +493,57 @@ mod tests {
     }
 
     #[test]
-    fn distances_report_the_match_not_the_threshold() {
+    fn distances_report_the_match_not_the_bound() {
         // X -- P -- Y -- Q -- Z -- R
         //
-        // X and Z are four hops apart and one symbol apart. Y is two hops from X
-        // but far from it in sequence, so the search has to go on to Z. R is the
+        // X and Z are four hops and two edits apart. Y is two hops from X but
+        // far from it in sequence, so the search has to go on to Z. R is the
         // other leaf and has no near UMI on its own side.
-        let umi_x = umi(b"AAAA");
-        let umi_z = umi(b"CAAA");
+        let umi_x = umi(b"AAAAAAAA");
+        let umi_z = umi(b"CCAAAAAA");
         let (graph, mapping) = mapped_graph(&[
-            (umi_x, umi(b"TTTT")),
-            (umi(b"GGGG"), umi(b"TTTT")),
-            (umi(b"GGGG"), umi(b"CGCG")),
-            (umi_z, umi(b"CGCG")),
-            (umi_z, umi(b"GCGC")),
+            (umi_x, umi(b"TTTTTTTT")),
+            (umi(b"GGGGGGGG"), umi(b"TTTTTTTT")),
+            (umi(b"GGGGGGGG"), umi(b"CGCGCGCG")),
+            (umi_z, umi(b"CGCGCGCG")),
+            (umi_z, umi(b"GAGAGAGA")),
         ]);
 
-        let (targets, stats) = graph_collapse(&graph, &mapping, 4, 1, 1);
+        let (targets, stats) = graph_collapse(&graph, &mapping, 4, LEVENSHTEIN_2, 1);
 
         assert_eq!(targets, HashMap::from_iter([(umi_x, umi_z)]));
         assert_eq!(stats.nodes_considered, 2);
         assert_eq!(stats.targets_found, 1);
         // The bound is 4 and the match is found at 4. Nothing is recorded at 2.
         assert_eq!(stats.bfs_distance_counts(), [(4, 1)]);
-        assert_eq!(stats.hamming_distance_counts(), [(1, 1)]);
+        assert_eq!(stats.umi_distance_counts(), [(2, 1)]);
 
         // With a bound of 2, Z is out of reach and nothing is found.
-        let (targets, stats) = graph_collapse(&graph, &mapping, 2, 1, 1);
+        let (targets, stats) = graph_collapse(&graph, &mapping, 2, LEVENSHTEIN_2, 1);
         assert!(targets.is_empty());
         assert_eq!(stats.nodes_considered, 2);
         assert_eq!(stats.targets_found, 0);
         assert!(stats.bfs_distance_counts().is_empty());
-        assert!(stats.hamming_distance_counts().is_empty());
+        assert!(stats.umi_distance_counts().is_empty());
     }
 
     #[test]
-    fn hamming_distance_two_is_recorded_when_the_threshold_allows_it() {
+    fn two_substitutions_are_recorded_as_distance_two() {
         // M -- H and M -- A, where A and H are two symbols apart and both are
-        // leaves. With threshold 2, each matches the other at two hops.
+        // leaves. Each matches the other at two hops.
         let umi_m = umi(b"GGGG");
         let umi_h = umi(b"CCAA");
         let umi_a = umi(b"AAAA");
         let (graph, mapping) = mapped_graph(&[(umi_m, umi_h), (umi_m, umi_a)]);
 
-        let (targets, stats) = graph_collapse(&graph, &mapping, 2, 2, 1);
+        let (targets, stats) = graph_collapse(&graph, &mapping, 2, LEVENSHTEIN_2, 1);
 
         // A comes first in UMI order, so `A -> H` is kept and `H -> A` closes a
         // loop and is dropped.
         assert_eq!(targets, HashMap::from_iter([(umi_a, umi_h)]));
         assert_eq!(stats.nodes_considered, 2);
         assert_eq!(stats.targets_found, 1);
-        assert_eq!(stats.hamming_distance_counts(), [(2, 1)]);
+        assert_eq!(stats.umi_distance_counts(), [(2, 1)]);
     }
 
     #[test]
@@ -565,93 +565,187 @@ mod tests {
     }
 
     #[test]
-    fn find_collapse_target_skips_even_nodes_beyond_the_hamming_threshold() {
+    fn find_collapse_target_skips_even_nodes_beyond_two_edits() {
         // From the three-leaf chain: A's even nodes are H, then C, then B.
-        // Only B is within threshold 1.
-        let umi_h = umi(b"AAAA");
-        let umi_c = umi(b"CAAA");
-        let umi_b = umi(b"CCAA");
-        let umi_a = umi(b"CCCA");
+        // Only B is within two edits.
+        let (graph, mapping, [umi_h, umi_c, umi_b, umi_a]) = chain_of_three_graph();
+        let find = |umi: UMI| {
+            find_collapse_target(
+                &graph,
+                &mapping,
+                mapping.map_umi_to_node_index(umi),
+                2,
+                LEVENSHTEIN_2,
+                &mut Default::default(),
+            )
+        };
+
+        assert_eq!(find(umi_a), Some((umi_b, 2, 2)));
+        assert_eq!(find(umi_b), Some((umi_c, 2, 2)));
+        assert_eq!(find(umi_c), Some((umi_h, 2, 2)));
+        assert_eq!(find(umi(TAIL)), None);
+    }
+
+    #[test]
+    fn find_collapse_target_returns_none_when_the_bound_stops_before_a_match() {
+        let (graph, mapping, [_, _, _, umi_a]) = chain_of_three_graph();
+        let node = mapping.map_umi_to_node_index(umi_a);
+
+        // The match is two hops away, so bounds 0 and 1 never reach it.
+        for bound in [0, 1] {
+            assert_eq!(
+                find_collapse_target(
+                    &graph,
+                    &mapping,
+                    node,
+                    bound,
+                    LEVENSHTEIN_2,
+                    &mut Default::default()
+                ),
+                None
+            );
+        }
+    }
+
+    /// A true UMI H with two edges, and a leaf L that shares one of H's
+    /// neighbors and is H read with an extra T after the fourth base: the
+    /// bases after it shift by one and H's last base leaves the window.
+    fn indel_leaf_graph() -> (Graph<u8>, UmiToNodeIndexMapping, UMI, UMI) {
+        let umi_h = umi(b"ACGTACGTACGTACGTACGTACGTACGT");
+        let umi_l = umi(b"ACGTTACGTACGTACGTACGTACGTACG");
+        let umi_g = umi(b"GGGGGGGGGGGGGGGGGGGGGGGGGGGG");
         let (graph, mapping) = mapped_graph(&[
-            (umi(b"GGGG"), umi_h),
-            (umi(b"GGGG"), umi_c),
-            (umi(b"GGGG"), umi_a),
-            (umi(b"GGGG"), umi_b),
-            (umi_h, umi(b"TTTT")),
+            (umi_h, umi_g),
+            (umi_h, umi(b"TTTTTTTTTTTTTTTTTTTTTTTTTTTT")),
+            (umi_l, umi_g),
         ]);
-        let node = |seq: &[u8]| mapping.map_umi_to_node_index(umi(seq));
+        (graph, mapping, umi_h, umi_l)
+    }
+
+    #[test]
+    fn indel_leaf_collapses_under_levenshtein_but_not_hamming() {
+        let (graph, mapping, umi_h, umi_l) = indel_leaf_graph();
+
+        let (targets, stats) = graph_collapse(&graph, &mapping, 2, DistanceMetric::Hamming(2), 1);
+        assert!(targets.is_empty());
+        assert_eq!(stats.targets_found, 0);
+
+        let (targets, stats) = graph_collapse(&graph, &mapping, 2, LEVENSHTEIN_2, 1);
+
+        assert_eq!(targets, HashMap::from_iter([(umi_l, umi_h)]));
+        // The leaves are L and the TTTT node. The match is two hops and two
+        // edits away.
+        assert_eq!(stats.nodes_considered, 2);
+        assert_eq!(stats.targets_found, 1);
+        assert_eq!(stats.bfs_distance_counts(), [(2, 1)]);
+        assert_eq!(stats.umi_distance_counts(), [(2, 1)]);
+    }
+
+    #[test]
+    fn find_collapse_target_reports_the_edit_distance() {
+        let (graph, mapping, umi_h, umi_l) = indel_leaf_graph();
+        let node = mapping.map_umi_to_node_index(umi_l);
 
         assert_eq!(
             find_collapse_target(
                 &graph,
                 &mapping,
-                node(b"CCCA"),
+                node,
                 2,
-                1,
+                LEVENSHTEIN_2,
                 &mut Default::default()
             ),
-            Some((umi_b, 2, 1))
+            Some((umi_h, 2, 2))
         );
         assert_eq!(
             find_collapse_target(
                 &graph,
                 &mapping,
-                node(b"CCAA"),
+                node,
                 2,
-                1,
-                &mut Default::default()
-            ),
-            Some((umi_c, 2, 1))
-        );
-        assert_eq!(
-            find_collapse_target(
-                &graph,
-                &mapping,
-                node(b"CAAA"),
-                2,
-                1,
-                &mut Default::default()
-            ),
-            Some((umi_h, 2, 1))
-        );
-        assert_eq!(
-            find_collapse_target(
-                &graph,
-                &mapping,
-                node(b"TTTT"),
-                2,
-                1,
+                DistanceMetric::Hamming(2),
                 &mut Default::default()
             ),
             None
         );
     }
 
+    /// Edit distance ≤ 2 accepts every pair that Hamming distance ≤ 2 accepts,
+    /// so every node that a Hamming ≤ 2 search collapses also finds a target
+    /// with Levenshtein ≤ 2, at most as many hops away.
     #[test]
-    fn find_collapse_target_returns_none_when_the_bound_stops_before_a_match() {
-        let umi_a = umi(b"CCCA");
-        let (graph, mapping) = mapped_graph(&[
-            (umi(b"GGGG"), umi(b"AAAA")),
-            (umi(b"GGGG"), umi(b"CAAA")),
-            (umi(b"GGGG"), umi_a),
-            (umi(b"GGGG"), umi(b"CCAA")),
-            (umi(b"AAAA"), umi(b"TTTT")),
-        ]);
-        let node = mapping.map_umi_to_node_index(umi_a);
+    fn levenshtein_finds_a_target_wherever_hamming_two_does() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Short UMIs, so that many leaves have a near UMI on their side.
+        let umi_edges: Vec<(UMI, UMI)> = (0..3000)
+            .map(|_| ((next() & 0xFFF) as UMI, ((next() & 0xFFF) | 0x1000) as UMI))
+            .collect();
+        let (graph, mapping) = mapped_graph(&umi_edges);
 
-        // The match is two hops away, so bounds 0 and 1 never reach it.
+        let mut scratch = Default::default();
+        let mut hamming_found = 0;
+        for (node, &degree) in graph.get_degrees().iter().enumerate() {
+            if degree > 1 {
+                continue;
+            }
+            let hamming = find_collapse_target(
+                &graph,
+                &mapping,
+                node,
+                6,
+                DistanceMetric::Hamming(2),
+                &mut scratch,
+            );
+            let levenshtein =
+                find_collapse_target(&graph, &mapping, node, 6, LEVENSHTEIN_2, &mut scratch);
+            if let Some((_, hamming_hops, _)) = hamming {
+                hamming_found += 1;
+                let (_, hops, _) = levenshtein.expect("missed a Hamming ≤ 2 match");
+                assert!(hops <= hamming_hops);
+            }
+        }
+        assert!(hamming_found > 0);
+    }
+
+    #[test]
+    fn levenshtein_up_to_one_is_hamming() {
+        // Equal-length UMIs are one edit apart only by a substitution.
+        let a = umi(b"ACGTACGTACGT") as u64;
+        for b in [
+            b"ACGTACGTACGT",
+            b"ACGTACCTACGT",
+            b"ACGTTACGTACG",
+            b"TTTTACGTACGT",
+        ] {
+            let b = umi(b) as u64;
+            for threshold in [0, 1] {
+                assert_eq!(
+                    DistanceMetric::Levenshtein(threshold).distance_within(a, b),
+                    DistanceMetric::Hamming(threshold).distance_within(a, b)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn levenshtein_above_two_counts_every_edit() {
+        // Two bases inserted after the fourth and the last two dropped: four
+        // edits, and far more substitutions.
+        let a = umi(b"ACGTACGTACGTACGTACGTACGTACGT") as u64;
+        let b = umi(b"ACGTTTACGTACGTACGTACGTACGTAC") as u64;
+
+        assert_eq!(DistanceMetric::Levenshtein(2).distance_within(a, b), None);
+        assert_eq!(DistanceMetric::Levenshtein(3).distance_within(a, b), None);
         assert_eq!(
-            find_collapse_target(&graph, &mapping, node, 0, 1, &mut Default::default()),
-            None
+            DistanceMetric::Levenshtein(4).distance_within(a, b),
+            Some(4)
         );
-        assert_eq!(
-            find_collapse_target(&graph, &mapping, node, 1, 1, &mut Default::default()),
-            None
-        );
-        // Threshold 0 rejects the one-symbol match.
-        assert_eq!(
-            find_collapse_target(&graph, &mapping, node, 2, 0, &mut Default::default()),
-            None
-        );
+        assert_eq!(DistanceMetric::Hamming(4).distance_within(a, b), None);
     }
 }

@@ -46,6 +46,16 @@ Run `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test` before consideri
 - **Python:** supported versions are defined by `requires-python` in `packages/python_bindings/pyproject.toml`, and the tested/built versions by `.github/workflows/test.yml` and `wheels.yml`. Do not hardcode version numbers elsewhere. The bindings' public names are registered in `python_bindings/src/lib.rs`.
 - New benchmarks are registered in `packages/pixelator_core/benches/main.rs`.
 
+## Doc comments vs. comments
+
+Rustdoc (`///`, `//!`) is the contract, read by callers. Plain `//` comments explain how the code works, read by whoever edits it.
+
+- **Put in rustdoc:** what the item does or returns, when to use it instead of a sibling, preconditions and panics, and anything a caller can observe (input encoding, length limits, padding behaviour, cost that grows with an argument).
+- **Put in `//` comments, next to the code they explain:** the algorithm and why it is correct, invariants and masking tricks, early-exit reasoning, shortcuts for special cases, references and variable name maps.
+- Do not mention private types, internal enums or variable names in the rustdoc of a public item. Describe the behaviour, not the mechanism.
+- Module docs (`//!`) say what the module offers and which entry point to use. They are not the place for derivations or citations.
+- When moving or merging code, move the comments with the code they describe. Do not gather explanations into a header just because they fit there.
+
 ## Git, PRs and releases
 
 - Open PRs against **`dev`**. They are squash-merged and the **PR title becomes the commit message**, so it must follow [Conventional Commits](https://www.conventionalcommits.org/) (`fix(graph): handle empty components`).

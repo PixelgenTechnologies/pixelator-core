@@ -1,4 +1,4 @@
-use crate::common::distances::{hamming_distance_2bit, within_hamming_distance};
+use crate::common::distances::hamming_distance_within;
 use crate::encoding::encode_dna_2bit;
 
 use csv::ReaderBuilder;
@@ -314,7 +314,7 @@ impl PanelSearcher {
     fn search_first_hit(&self, seq: u64, scan: &[(u64, i32)]) -> MarkerMatch {
         scan.iter()
             .find(|&&(marker_seq, _)| {
-                within_hamming_distance(seq, marker_seq, self.mismatch_threshold)
+                hamming_distance_within(seq, marker_seq, self.mismatch_threshold).is_some()
             })
             .map(|&(_, index)| MarkerMatch::Hit(index))
             .unwrap_or(MarkerMatch::Miss)
@@ -325,10 +325,10 @@ impl PanelSearcher {
         let mut best_distance = self.mismatch_threshold + 1;
         let mut tie = false;
         for &(marker_seq, index) in scan {
-            let distance = hamming_distance_2bit(seq, marker_seq);
-            if distance > self.mismatch_threshold {
+            let Some(distance) = hamming_distance_within(seq, marker_seq, self.mismatch_threshold)
+            else {
                 continue;
-            }
+            };
             if distance < best_distance {
                 best_distance = distance;
                 best_index = Some(index);
@@ -644,12 +644,12 @@ mod tests {
         // Distance 2 from both A and B.
         let query = encode_dna_2bit(b"TTAAAAAAAA");
         assert_eq!(
-            hamming_distance_2bit(query, encode_dna_2bit(b"AAAAAAAAAA")),
-            2
+            hamming_distance_within(query, encode_dna_2bit(b"AAAAAAAAAA"), 2),
+            Some(2)
         );
         assert_eq!(
-            hamming_distance_2bit(query, encode_dna_2bit(b"TTTTAAAAAA")),
-            2
+            hamming_distance_within(query, encode_dna_2bit(b"TTTTAAAAAA"), 2),
+            Some(2)
         );
         assert_eq!(searcher.search_seq1(query), MarkerMatch::Ambiguous);
     }

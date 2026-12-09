@@ -11,7 +11,7 @@ use pixelator_core::common::graph::Graph;
 use pixelator_core::common::node_indexing::UmiToNodeIndexMapping;
 use pixelator_core::common::types::UMI;
 
-use pixelator_core::graph_collapse::{graph_collapse, CollapseStats};
+use pixelator_core::graph_collapse::{graph_collapse, CollapseStats, DistanceMetric};
 
 fn to_py_err(err: impl std::fmt::Debug) -> PyErr {
     PyRuntimeError::new_err(format!("{err:?}"))
@@ -38,10 +38,17 @@ type Rename = (u32, u64, u64);
 ///         only has to tell components apart; the caller maps it back to a name.
 ///     n_threads: Number of worker threads for the search.
 ///     bfs_threshold: Maximum graph distance searched for a correction target.
-///     hamming_threshold: Maximum Hamming distance between an investigated UMI
-///         and its correction target.
 ///     max_degree: Nodes with degree above this value are not searched. The
 ///         default, 1, investigates only leaves.
+///     distance_metric: How an investigated UMI is compared with a candidate.
+///         `"levenshtein"` (the default) counts substitutions, insertions and
+///         deletions, which also catches a UMI read with an indel inside its
+///         window. `"hamming"` counts substitutions only. UMIs on the same
+///         side must have the same length.
+///     distance_threshold: Maximum distance, under `distance_metric`, between
+///         an investigated UMI and its correction target. With
+///         `"levenshtein"`, a threshold of 0 or 1 is checked as Hamming
+///         distance, which gives the same result for UMIs of the same length.
 ///
 /// Returns:
 ///     A `(renames, stats)` tuple.
@@ -61,7 +68,8 @@ type Rename = (u32, u64, u64);
 ///       a loop is not counted, and neither is a pair that the caller later
 ///       discards (for example for differing markers).
 ///     - `bfs_distance_distribution`: `{hops: count}` over kept matches.
-///     - `hamming_distance_distribution`: `{distance: count}` over kept matches.
+///     - `umi_distance_distribution`: `{distance: count}` over kept matches.
+///       The distance is measured with `distance_metric`.
 ///
 ///     Both distributions list only distances that occurred, in ascending
 ///     order. Each distance is that of the match as found: for a chain
@@ -69,7 +77,8 @@ type Rename = (u32, u64, u64);
 ///     A to H.
 ///
 /// Raises:
-///     ValueError: If the arrays differ in length.
+///     ValueError: If the arrays differ in length, or `distance_metric` is
+///         neither `"levenshtein"` nor `"hamming"`.
 #[pyfunction(
     name = "graph_collapse",
     signature = (
@@ -78,8 +87,9 @@ type Rename = (u32, u64, u64);
         component,
         n_threads,
         bfs_threshold=6,
-        hamming_threshold=2,
         max_degree=1,
+        distance_metric="levenshtein",
+        distance_threshold=2,
     )
 )]
 #[allow(clippy::too_many_arguments)]
@@ -90,9 +100,19 @@ pub fn py_graph_collapse<'py>(
     component: PyReadonlyArray1<'py, u32>,
     n_threads: usize,
     bfs_threshold: u64,
-    hamming_threshold: u8,
     max_degree: u64,
+    distance_metric: &str,
+    distance_threshold: u8,
 ) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyDict>)> {
+    let metric = match distance_metric {
+        "levenshtein" => DistanceMetric::Levenshtein(distance_threshold),
+        "hamming" => DistanceMetric::Hamming(distance_threshold),
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "distance_metric must be \"levenshtein\" or \"hamming\", got {other:?}"
+            )))
+        }
+    };
     let (umi1, umi2, component) = (umi1.as_array(), umi2.as_array(), component.as_array());
     if umi1.len() != umi2.len() || umi1.len() != component.len() {
         return Err(PyValueError::new_err(format!(
@@ -115,7 +135,7 @@ pub fn py_graph_collapse<'py>(
         .build()
         .map_err(to_py_err)?;
     let (renames, stats) = py.detach(move || {
-        pool.install(|| collapse_edgelist(rows, bfs_threshold, hamming_threshold, max_degree))
+        pool.install(|| collapse_edgelist(rows, bfs_threshold, metric, max_degree))
     });
 
     Ok((renames_to_dict(py, renames)?, stats_to_dict(py, &stats)?))
@@ -131,7 +151,7 @@ pub fn py_graph_collapse<'py>(
 fn collapse_edgelist(
     mut rows: Vec<EdgelistRow>,
     bfs_threshold: u64,
-    hamming_threshold: u8,
+    metric: DistanceMetric,
     max_degree: u64,
 ) -> (Vec<Rename>, CollapseStats) {
     // Node indices and neighbor order follow the edge order, and they decide
@@ -141,9 +161,7 @@ fn collapse_edgelist(
 
     let per_component: Vec<(Vec<Rename>, CollapseStats)> = rows
         .par_chunk_by(|a, b| a.0 == b.0)
-        .map(|component_rows| {
-            collapse_component(component_rows, bfs_threshold, hamming_threshold, max_degree)
-        })
+        .map(|component_rows| collapse_component(component_rows, bfs_threshold, metric, max_degree))
         .collect();
 
     let mut stats = CollapseStats::default();
@@ -162,7 +180,7 @@ fn collapse_edgelist(
 fn collapse_component(
     rows: &[EdgelistRow],
     bfs_threshold: u64,
-    hamming_threshold: u8,
+    metric: DistanceMetric,
     max_degree: u64,
 ) -> (Vec<Rename>, CollapseStats) {
     let component = rows[0].0;
@@ -178,7 +196,7 @@ fn collapse_component(
         &graph,
         &umi_mapping,
         bfs_threshold as usize,
-        hamming_threshold,
+        metric,
         max_degree as usize,
     );
     let mut renames: Vec<Rename> = targets
@@ -220,11 +238,11 @@ fn stats_to_dict<'py>(py: Python<'py>, stats: &CollapseStats) -> PyResult<Bound<
     }
     out.set_item("bfs_distance_distribution", bfs_distance_dict)?;
 
-    let hamming_distance_dict = PyDict::new(py);
-    for (d, c) in stats.hamming_distance_counts() {
-        hamming_distance_dict.set_item(d, c)?;
+    let umi_distance_dict = PyDict::new(py);
+    for (d, c) in stats.umi_distance_counts() {
+        umi_distance_dict.set_item(d, c)?;
     }
-    out.set_item("hamming_distance_distribution", hamming_distance_dict)?;
+    out.set_item("umi_distance_distribution", umi_distance_dict)?;
 
     Ok(out)
 }
@@ -239,29 +257,32 @@ mod tests {
         encode_dna_2bit(seq.as_bytes())
     }
 
+    /// The default metric.
+    const LEVENSHTEIN_2: DistanceMetric = DistanceMetric::Levenshtein(2);
+
     #[test]
     fn chain_collapses_within_its_component_only() {
         // A chain A -> B -> H in component 7. Its rows are interleaved with
-        // component 3, so grouping cannot rely on the row order. CCAA is one
-        // symbol from CAAA, and CAAA is one symbol from both CCAA and AAAA.
-        // Rows are sorted before the search, so CAAA meets AAAA, the chain's
-        // end, first. Component 3 is one edge between two distant UMIs, which
-        // has no collapse target. M and N are umi1 and every other UMI is
-        // umi2, so none sits on both sides.
-        let umi_m = umi("GGGG");
-        let umi_h = umi("AAAA");
-        let umi_a = umi("CCAA");
-        let umi_b = umi("CAAA");
-        let umi_n = umi("TTTT");
+        // component 3, so grouping cannot rely on the row order. A is two edits
+        // from B and four from H, and B is two edits from both A and H. Rows
+        // are sorted before the search, so B meets H, the chain's end, first.
+        // Component 3 is one edge between two distant UMIs, which has no
+        // collapse target. M and N are umi1 and every other UMI is umi2, so
+        // none sits on both sides.
+        let umi_m = umi("GGGGGGGG");
+        let umi_h = umi("AAAAAAAA");
+        let umi_a = umi("CCCCAAAA");
+        let umi_b = umi("CCAAAAAA");
+        let umi_n = umi("TTTTTTTT");
         let rows = vec![
             (7, umi_m, umi_h),
-            (3, umi("ACAC"), umi("GTGT")),
+            (3, umi("ACACACAC"), umi("GTGTGTGT")),
             (7, umi_m, umi_b),
             (7, umi_n, umi_h),
             (7, umi_m, umi_a),
         ];
 
-        let (renames, stats) = collapse_edgelist(rows, 2, 1, 1);
+        let (renames, stats) = collapse_edgelist(rows, 2, LEVENSHTEIN_2, 1);
 
         let mut expected = vec![(7, umi_a, umi_h), (7, umi_b, umi_h)];
         expected.sort_unstable();
@@ -272,7 +293,7 @@ mod tests {
         assert_eq!(stats.nodes_considered, 5);
         assert_eq!(stats.targets_found, 2);
         assert_eq!(stats.bfs_distance_counts(), [(2, 2)]);
-        assert_eq!(stats.hamming_distance_counts(), [(1, 2)]);
+        assert_eq!(stats.umi_distance_counts(), [(2, 2)]);
     }
 
     #[test]
@@ -292,7 +313,7 @@ mod tests {
             (1, umi_n, umi_h),
         ];
 
-        let (renames, stats) = collapse_edgelist(rows, 2, 1, 1);
+        let (renames, stats) = collapse_edgelist(rows, 2, LEVENSHTEIN_2, 1);
 
         assert_eq!(renames, vec![(1, umi_a, umi_h), (2, umi_a, umi_h)]);
         assert_eq!(stats.total_components, 2);
@@ -300,8 +321,30 @@ mod tests {
     }
 
     #[test]
+    fn levenshtein_collapses_an_indel_leaf_that_hamming_keeps() {
+        // H has two edges. L shares one of H's neighbors and is H read with an
+        // extra T after the fourth base, so its last base left the window.
+        let umi_h = umi("ACGTACGTACGTACGTACGTACGTACGT");
+        let umi_l = umi("ACGTTACGTACGTACGTACGTACGTACG");
+        let umi_g = umi("GGGGGGGGGGGGGGGGGGGGGGGGGGGG");
+        let rows = vec![
+            (0, umi_h, umi_g),
+            (0, umi_h, umi("TTTTTTTTTTTTTTTTTTTTTTTTTTTT")),
+            (0, umi_l, umi_g),
+        ];
+
+        let (renames, stats) = collapse_edgelist(rows.clone(), 2, DistanceMetric::Hamming(2), 1);
+        assert!(renames.is_empty());
+        assert_eq!(stats.targets_found, 0);
+
+        let (renames, stats) = collapse_edgelist(rows, 2, LEVENSHTEIN_2, 1);
+        assert_eq!(renames, vec![(0, umi_l, umi_h)]);
+        assert_eq!(stats.umi_distance_counts(), [(2, 1)]);
+    }
+
+    #[test]
     fn empty_edgelist_returns_no_renames() {
-        let (renames, stats) = collapse_edgelist(Vec::new(), 2, 1, 1);
+        let (renames, stats) = collapse_edgelist(Vec::new(), 2, LEVENSHTEIN_2, 1);
 
         assert!(renames.is_empty());
         assert_eq!(stats.total_components, 0);
