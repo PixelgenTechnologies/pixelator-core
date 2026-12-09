@@ -1,10 +1,5 @@
-mod bounded_levenshtein;
 mod hamming;
 mod levenshtein;
-mod levenshtein_2;
-mod myers;
 
-pub use bounded_levenshtein::within_bounded_levenshtein;
-pub use hamming::{hamming_distance_2bit, within_hamming_distance};
-pub use levenshtein::bounded_levenshtein_distance;
-pub use levenshtein_2::levenshtein_2_distance;
+pub use hamming::hamming_distance_within;
+pub use levenshtein::{infix_levenshtein_matches, levenshtein_distance_within};

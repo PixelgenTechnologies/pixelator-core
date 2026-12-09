@@ -1,6 +1,6 @@
 use crate::common::Assay;
 use crate::common::assay::RegionType;
-use crate::common::distances::within_bounded_levenshtein;
+use crate::common::distances::infix_levenshtein_matches;
 use crate::encoding::{encode_dna_2bit, encode_dna_2bit_rc};
 
 /// Flags UMIs contaminated by a linker binding site (LBS).
@@ -95,7 +95,7 @@ impl LbsSearcher {
     /// any retained LBS reference or its reverse complement.
     pub fn search(&self, umi: u64) -> bool {
         self.references.iter().any(|&(text, text_len)| {
-            within_bounded_levenshtein(umi, self.umi_len, text, text_len, u32::from(self.max_edits))
+            infix_levenshtein_matches(umi, self.umi_len, text, text_len, u32::from(self.max_edits))
         })
     }
 }

@@ -7,7 +7,7 @@ use pixelator_core::common::io::create_graph_and_umi_mapping_from_parquet_file;
 use pixelator_core::common::node_indexing::UmiToNodeIndexMapping;
 use pixelator_core::common::types::NodeIdx;
 use pixelator_core::graph_collapse::{
-    DistanceMetric, GraphCollapseExt, find_collapse_target, graph_collapse,
+    DistanceMetric, bounded_even_breadth_first_search_iter, find_collapse_target, graph_collapse,
 };
 use rayon::ThreadPoolBuilder;
 
@@ -78,8 +78,7 @@ fn bench_bounded_even_breadth_first_search(bencher: Bencher, bound: usize) {
             let found: usize = start_nodes
                 .iter()
                 .map(|&node| {
-                    graph
-                        .bounded_even_breadth_first_search_iter(node, Some(bound), &mut scratch)
+                    bounded_even_breadth_first_search_iter(graph, node, Some(bound), &mut scratch)
                         .count()
                 })
                 .sum();
