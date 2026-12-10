@@ -280,14 +280,14 @@ pub fn run_connected_components<'py>(
         .zip(umi2.iter())
         .map(|(&umi1, &umi2)| (umi1 as usize, umi2 as usize))
         .collect();
-    umi_pairs.par_sort_unstable(); // Makes result deterministic
-
-    let umi_mapping = UmiToNodeIndexMapping::from_umi_pairs(umi_pairs.clone());
-    let num_nodes = umi_mapping.get_num_of_nodes();
-    let edges = umi_mapping.map_umi_pair_iterator_to_edge(umi_pairs);
-    let graph = Graph::<usize>::from_edges(edges, num_nodes);
-
     let (umis, components) = detach_io(py, || {
+        umi_pairs.par_sort_unstable(); // Makes result deterministic
+
+        let umi_mapping = UmiToNodeIndexMapping::from_umi_pairs(umi_pairs.iter().copied());
+        let num_nodes = umi_mapping.get_num_of_nodes();
+        let edges = umi_mapping.map_umi_pair_iterator_to_edge(umi_pairs);
+        let graph = Graph::<usize>::from_edges(edges, num_nodes);
+
         let umis: Vec<u64> = (0..num_nodes)
             .map(|node_id| umi_mapping.map_node_index_to_umi(node_id) as u64)
             .collect();
