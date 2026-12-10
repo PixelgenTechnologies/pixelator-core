@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.0](https://github.com/PixelgenTechnologies/pixelator-core/compare/v3.0.1...v4.0.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* run_connected_components works in memory on umi arrays ([#89](https://github.com/PixelgenTechnologies/pixelator-core/issues/89))
+* Add Levenshtein as option for graph-collapse distance metric. ([#86](https://github.com/PixelgenTechnologies/pixelator-core/issues/86))
+
+### Features
+
+* Add Levenshtein as option for graph-collapse distance metric. ([#86](https://github.com/PixelgenTechnologies/pixelator-core/issues/86)) ([f4a2b1d](https://github.com/PixelgenTechnologies/pixelator-core/commit/f4a2b1d1a0be74faf446a44d8b15ae7b2a957a61))
+* **edgelist:** index single-end reads from both sides ([#47](https://github.com/PixelgenTechnologies/pixelator-core/issues/47)) ([e01ae85](https://github.com/PixelgenTechnologies/pixelator-core/commit/e01ae85bbc9c1210ba426b2167d1302dd403d140))
+* run_connected_components works in memory on umi arrays ([#89](https://github.com/PixelgenTechnologies/pixelator-core/issues/89)) ([d13fced](https://github.com/PixelgenTechnologies/pixelator-core/commit/d13fced9493444163b0ae2dc690cd9efabdd181d))
+
 ## [3.0.1](https://github.com/PixelgenTechnologies/pixelator-core/compare/v3.0.0...v3.0.1) (2026-12-02)
 
 
