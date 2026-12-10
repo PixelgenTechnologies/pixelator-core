@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796911685567,
+  "lastUpdate": 1796918832511,
   "repoUrl": "https://github.com/PixelgenTechnologies/pixelator-core",
   "entries": {
     "Native Community Detection Benchmark": [
@@ -7833,6 +7833,145 @@ window.BENCHMARK_DATA = {
           {
             "name": "bench_parquet_writing",
             "value": 0.7429,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "296472598+pixelatorbot[bot]@users.noreply.github.com",
+            "name": "pixelatorbot[bot]",
+            "username": "pixelatorbot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ebf30a06720fde215ffb3ed0fe5ec40b7fb2bb91",
+          "message": "chore(dev): release 4.0.0 (#87)\n\nCo-authored-by: pixelatorbot[bot] <296472598+pixelatorbot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-10T17:01:39+01:00",
+          "tree_id": "3ac15720ada86537fdaddd8628c0f71ae0c4ae20",
+          "url": "https://github.com/PixelgenTechnologies/pixelator-core/commit/ebf30a06720fde215ffb3ed0fe5ec40b7fb2bb91"
+        },
+        "date": 1796918830422,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "bench_fast_label_propagation",
+            "value": 0.004054,
+            "unit": "s"
+          },
+          {
+            "name": "bench_leiden_modularity",
+            "value": 0.02247,
+            "unit": "s"
+          },
+          {
+            "name": "bench_leiden_modularity_medium",
+            "value": 12.29,
+            "unit": "s"
+          },
+          {
+            "name": "bench_connected_components",
+            "value": 0.2582,
+            "unit": "s"
+          },
+          {
+            "name": "bench_edgelist_paired",
+            "value": 0.3979,
+            "unit": "s"
+          },
+          {
+            "name": "bench_bounded_even_breadth_first_search/2",
+            "value": 0.1,
+            "unit": "s"
+          },
+          {
+            "name": "bench_bounded_even_breadth_first_search/4",
+            "value": 1.005,
+            "unit": "s"
+          },
+          {
+            "name": "bench_bounded_even_breadth_first_search/6",
+            "value": 7.7,
+            "unit": "s"
+          },
+          {
+            "name": "bench_find_collapse_target/2",
+            "value": 0.1456,
+            "unit": "s"
+          },
+          {
+            "name": "bench_find_collapse_target/4",
+            "value": 1.12,
+            "unit": "s"
+          },
+          {
+            "name": "bench_find_collapse_target/6",
+            "value": 7.882,
+            "unit": "s"
+          },
+          {
+            "name": "bench_graph_collapse/2",
+            "value": 0.09403,
+            "unit": "s"
+          },
+          {
+            "name": "bench_graph_collapse/4",
+            "value": 0.5396000000000001,
+            "unit": "s"
+          },
+          {
+            "name": "bench_graph_collapse/6",
+            "value": 3.87,
+            "unit": "s"
+          },
+          {
+            "name": "bench_graph_collapse_hamming/2",
+            "value": 0.08771,
+            "unit": "s"
+          },
+          {
+            "name": "bench_graph_collapse_hamming/4",
+            "value": 0.5194,
+            "unit": "s"
+          },
+          {
+            "name": "bench_graph_collapse_hamming/6",
+            "value": 2.936,
+            "unit": "s"
+          },
+          {
+            "name": "mem_fast_label_propagation",
+            "value": 53.2532,
+            "unit": "MiB"
+          },
+          {
+            "name": "mem_graph_construction",
+            "value": 410.2707,
+            "unit": "MiB"
+          },
+          {
+            "name": "mem_leiden_modularity",
+            "value": 564.5752,
+            "unit": "MiB"
+          },
+          {
+            "name": "bench_create_graph_from_parquet",
+            "value": 1.165,
+            "unit": "s"
+          },
+          {
+            "name": "bench_parquet_reading",
+            "value": 0.3587,
+            "unit": "s"
+          },
+          {
+            "name": "bench_parquet_writing",
+            "value": 1.925,
             "unit": "s"
           }
         ]
