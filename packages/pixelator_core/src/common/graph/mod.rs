@@ -2,6 +2,7 @@ use rustc_hash::FxHashSet as HashSet;
 use sprs::CsMat;
 use std::collections::VecDeque;
 
+use crate::common::cancellation::checkpoint;
 use crate::common::types::{Edge, EdgeWeight, NodeIdx};
 
 mod statistics;
@@ -258,6 +259,7 @@ impl<T: EdgeWeight> Graph<T> {
                         queue.push_back(neighbor);
                     }
                 }
+                checkpoint();
             }
         }
         labels

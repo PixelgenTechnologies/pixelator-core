@@ -1,4 +1,9 @@
 //! Bindings for graph statistics, connected components, and community detection.
+use numpy::{IntoPyArray, PyReadonlyArray1};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use rayon::prelude::*;
 
 use std::time::Duration;
 
@@ -7,9 +12,9 @@ use pixelator_core::common::io::{
     create_graph_and_umi_mapping_from_parquet_file, filter_out_crossing_edges_from_edge_list,
     write_node_partitions_to_parquet,
 };
-use pyo3::prelude::*;
 
-use pixelator_core::common::graph::GraphProperties;
+use pixelator_core::common::graph::{Graph, GraphProperties};
+use pixelator_core::common::node_indexing::UmiToNodeIndexMapping;
 use pixelator_core::common::node_partitioning::{
     FastNodePartitioning, LeidenNodePartitioning, NodePartitioning,
 };
@@ -238,37 +243,63 @@ pub fn run_hybrid_community_detection(
     })
 }
 
-/// Finds the connected components of a graph.
+/// Finds the connected components of a graph given as an edge list.
 ///
 /// # Arguments
-/// * `parquet_file` - Path to the Parquet file containing the edge list.
-/// * `output` - Path to the output parquet file. Default is `node_partitions.parquet`.
+/// * `umi1` - 1-D uint64 numpy array with the 2-bit-encoded `umi1` of each edge.
+/// * `umi2` - 1-D uint64 numpy array with the 2-bit-encoded `umi2` of each edge. Must have the
+///   same length as `umi1`.
 ///
 /// # Returns
-/// * The number of connected components found.
+/// A dict of two equally long 1-D uint64 numpy arrays, with one entry per distinct UMI:
+/// * `umis` - The UMIs.
+/// * `components` - The id of the connected component of each UMI. Ids are `0..n_components`
+///   and carry no meaning beyond telling components apart.
 ///
-/// The node partitioning (one partition per connected component) is written in a Parquet
-/// file as specified by the `output` parameter.
-#[pyfunction(signature = (
-    parquet_file,
-    output="node_partitions.parquet"
-))]
-pub fn run_connected_components(
-    py: Python<'_>,
-    parquet_file: &str,
-    output: &str,
-) -> PyResult<usize> {
-    detach_io(py, || {
-        let (umi_mapping, graph) =
-            create_graph_and_umi_mapping_from_parquet_file::<usize>(parquet_file);
+/// The entries are in a deterministic order that does not depend on the order of the input
+/// edges, but they are not sorted by UMI.
+///
+/// # Raises
+/// * `ValueError` - If `umi1` and `umi2` have different lengths.
+#[pyfunction(signature = (umi1, umi2))]
+pub fn run_connected_components<'py>(
+    py: Python<'py>,
+    umi1: PyReadonlyArray1<'py, u64>,
+    umi2: PyReadonlyArray1<'py, u64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (umi1, umi2) = (umi1.as_array(), umi2.as_array());
+    if umi1.len() != umi2.len() {
+        return Err(PyValueError::new_err(format!(
+            "umi1 and umi2 must have the same length, got {} and {}",
+            umi1.len(),
+            umi2.len(),
+        )));
+    }
+    let mut umi_pairs: Vec<(usize, usize)> = umi1
+        .iter()
+        .zip(umi2.iter())
+        .map(|(&umi1, &umi2)| (umi1 as usize, umi2 as usize))
+        .collect();
+    let (umis, components) = detach_io(py, || {
+        umi_pairs.par_sort_unstable(); // Makes result deterministic
 
-        let node_to_component = graph.connected_components();
-        let node_partition = FastNodePartitioning::initialize_from_partitions(node_to_component);
+        let umi_mapping = UmiToNodeIndexMapping::from_umi_pairs(umi_pairs.iter().copied());
+        let num_nodes = umi_mapping.get_num_of_nodes();
+        let edges = umi_mapping.map_umi_pair_iterator_to_edge(umi_pairs);
+        let graph = Graph::<usize>::from_edges(edges, num_nodes);
 
-        write_node_partitions_to_parquet(output, &node_partition, &umi_mapping, None)?;
+        let umis: Vec<u64> = (0..num_nodes)
+            .map(|node_id| umi_mapping.map_node_index_to_umi(node_id) as u64)
+            .collect();
+        let components: Vec<usize> = graph.connected_components();
+        Ok((umis, components))
+    })?;
 
-        Ok(node_partition.num_partitions())
-    })
+    let out = PyDict::new(py);
+    out.set_item("umis", umis.into_pyarray(py))?;
+    out.set_item("components", components.into_pyarray(py))?;
+
+    Ok(out)
 }
 
 /// Finds community partitioning using the Fast Label Propagation (FLP) algorithm.

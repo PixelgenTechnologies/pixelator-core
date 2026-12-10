@@ -48,6 +48,7 @@ pip install dist/*.whl
 ## Quickstart
 
 ```python
+import pyarrow.parquet as pq
 from pixelator_core import (
     find_graph_statistics,
     run_connected_components,
@@ -62,12 +63,14 @@ parquet_file = "./edgelist.parquet"
 n_nodes, n_edges, n_components, frac_lcc = find_graph_statistics(parquet_file)
 print(n_nodes, n_edges, n_components, frac_lcc)
 
-# 2) Find connected components and write node partitions
-n_partitions = run_connected_components(
-    parquet_file,
-    output="./connected_components.parquet",
+# 2) Find connected components of an in-memory edge list
+edges = pq.read_table(parquet_file, columns=["umi1", "umi2"])
+components = run_connected_components(
+    edges["umi1"].to_numpy(),  # uint64 numpy arrays
+    edges["umi2"].to_numpy(),
 )
-print("Connected components found:", n_partitions)
+# `components` is a dict of two numpy arrays: "umis" and "components"
+print("Connected components found:", len(set(components["components"].tolist())))
 
 # 3) Run hybrid graph workflow and write filtered edge list
 (
@@ -92,8 +95,9 @@ print("Pre recovery nodes:", pre_recovery_stats.node_count)
 ## Input and Output
 
 - Input is expected to be an edge-list Parquet file compatible with `pixelator-core`.
-- `run_connected_components`, `run_label_propagation`, and `run_leiden` produce
-  node-partition Parquet outputs.
+- `run_connected_components` takes the `umi1` and `umi2` columns as uint64 numpy arrays
+  and returns the component of each UMI as a dict of numpy arrays.
+- `run_label_propagation` and `run_leiden` produce node-partition Parquet outputs.
 - `run_hybrid_community_detection` produces a filtered edge-list Parquet output.
 - Output paths are optional; defaults are used when omitted.
 

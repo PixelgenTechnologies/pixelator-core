@@ -1,0 +1,126 @@
+"""Tests for the Leiden, label propagation and hybrid community detection bindings."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pixelator_core
+import pyarrow.parquet as pq
+import pytest
+
+
+def test_run_leiden(small_parquet_path: str, tmp_path: Path) -> None:
+    n_nodes, *_ = pixelator_core.find_graph_statistics(small_parquet_path)
+    out = tmp_path / "leiden_partitions.parquet"
+    n_partitions, quality = pixelator_core.run_leiden(
+        small_parquet_path,
+        max_iteration=None,
+        partition=None,
+        resolution=1.0,
+        output=str(out),
+        randomness=0.1,
+        seed=42,
+    )
+    assert out.is_file()
+    assert isinstance(n_partitions, int) and n_partitions >= 1
+    assert isinstance(quality, float)
+    assert pq.read_metadata(out).num_rows == n_nodes
+
+
+def test_run_leiden_with_absolute_merge_threshold(
+    small_parquet_path: str, tmp_path: Path
+) -> None:
+    n_nodes, *_ = pixelator_core.find_graph_statistics(small_parquet_path)
+    out = tmp_path / "leiden_partitions_absolute_threshold.parquet"
+    n_partitions, quality = pixelator_core.run_leiden(
+        small_parquet_path,
+        max_iteration=None,
+        partition=None,
+        resolution=1.0,
+        output=str(out),
+        randomness=0.1,
+        seed=42,
+        merge_edge_threshold=10,
+    )
+    assert out.is_file()
+    assert isinstance(n_partitions, int) and n_partitions >= 1
+    assert isinstance(quality, float)
+    assert pq.read_metadata(out).num_rows == n_nodes
+
+
+def test_run_leiden_with_relative_merge_threshold(
+    small_parquet_path: str, tmp_path: Path
+) -> None:
+    n_nodes, *_ = pixelator_core.find_graph_statistics(small_parquet_path)
+    out = tmp_path / "leiden_partitions_relative_threshold.parquet"
+    n_partitions, quality = pixelator_core.run_leiden(
+        small_parquet_path,
+        max_iteration=None,
+        partition=None,
+        resolution=1.0,
+        output=str(out),
+        randomness=0.1,
+        seed=42,
+        merge_edge_threshold_relative=0.1,
+    )
+    assert out.is_file()
+    assert isinstance(n_partitions, int) and n_partitions >= 1
+    assert isinstance(quality, float)
+    assert pq.read_metadata(out).num_rows == n_nodes
+
+
+def test_run_leiden_with_both_merge_thresholds_raises(
+    small_parquet_path: str, tmp_path: Path
+) -> None:
+    out = tmp_path / "leiden_partitions_invalid_thresholds.parquet"
+    with pytest.raises(
+        ValueError,
+        match="`merge_edge_threshold` and `merge_edge_threshold_relative` cannot both be used at the same time",
+    ):
+        pixelator_core.run_leiden(
+            small_parquet_path,
+            max_iteration=None,
+            partition=None,
+            resolution=1.0,
+            output=str(out),
+            randomness=0.1,
+            seed=42,
+            merge_edge_threshold=10,
+            merge_edge_threshold_relative=0.1,
+        )
+
+
+def test_run_label_propagation(small_parquet_path: str, tmp_path: Path) -> None:
+    out = tmp_path / "flp_partitions.parquet"
+    n_partitions = pixelator_core.run_label_propagation(
+        small_parquet_path,
+        epochs=1,
+        output=str(out),
+    )
+    assert out.is_file()
+    assert isinstance(n_partitions, int) and n_partitions >= 1
+
+
+def test_run_hybrid_community_detection(
+    small_parquet_path: str, tmp_path: Path
+) -> None:
+    out = tmp_path / "hybrid_edges.parquet"
+    path_returned, pre_stats, post_flp, post_recovery = (
+        pixelator_core.run_hybrid_community_detection(
+            small_parquet_path,
+            resolution=1.0,
+            output=str(out),
+            flp_epochs=1,
+            randomness=0.1,
+            seed=42,
+            max_iteration=None,
+            multiplet_recovery=False,
+        )
+    )
+    assert path_returned == str(out)
+    assert out.is_file()
+    for stats in (pre_stats, post_flp, post_recovery):
+        assert stats.node_count > 0
+        assert stats.edge_weight_sum > 0
+        assert stats.n_connected_components >= 1
+        assert 0.0 < stats.fraction_in_largest_component <= 1.0
