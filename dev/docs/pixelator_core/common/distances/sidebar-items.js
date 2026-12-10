@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["hamming_distance_2bit","within_bounded_levenshtein","within_hamming_distance"]};
+window.SIDEBAR_ITEMS = {"fn":["hamming_distance_within","infix_levenshtein_matches","levenshtein_distance_within"]};

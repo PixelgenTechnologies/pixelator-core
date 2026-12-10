@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["find_collapse_target","graph_collapse"],"struct":["CollapseStats"],"trait":["GraphCollapseExt"]};
+window.SIDEBAR_ITEMS = {"enum":["DistanceMetric"],"fn":["bounded_even_breadth_first_search_iter","find_collapse_target","graph_collapse"],"struct":["CollapseStats"]};
