@@ -5,6 +5,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
 
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use pixelator_core::common::cancellation::{checkpoint, run_with, CancellationToken};
@@ -36,22 +37,41 @@ use paste::paste;
 /// How often the calling thread wakes up to let Python handle signals such as Ctrl+C.
 const SIGNAL_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Guard that marks the worker finished and wakes the waiting thread on drop,
+/// including if the worker unwinds.
+struct NotifyOnDrop<'a> {
+    done: &'a (Mutex<bool>, Condvar),
+}
+
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.done;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *finished = true;
+        cvar.notify_one();
+    }
+}
+
 /// Runs `job` on a worker thread with the GIL released, and returns what it produced.
 ///
-/// Meanwhile the calling thread wakes up every [`SIGNAL_CHECK_INTERVAL`] to run Python's
-/// signal handlers. If one raises, e.g. `KeyboardInterrupt` on Ctrl+C, the worker's
-/// [`CancellationToken`] is cancelled, the worker is waited for, and the handler's exception is
-/// returned. The algorithms stop at their next [`checkpoint`](pixelator_core::common::cancellation::checkpoint).
+/// Meanwhile the calling thread wakes up every [`SIGNAL_CHECK_INTERVAL`] (or immediately when
+/// the worker finishes) to run Python's signal handlers. If one raises, e.g. `KeyboardInterrupt`
+/// on Ctrl+C, the worker's [`CancellationToken`] is cancelled, the worker is waited for, and the
+/// handler's exception is returned. The algorithms stop at their next
+/// [`checkpoint`](pixelator_core::common::cancellation::checkpoint).
 fn detach_io<T: Send>(
     py: Python<'_>,
     job: impl FnOnce() -> Result<T, Box<dyn std::error::Error + Send + Sync>> + Send,
 ) -> PyResult<T> {
     let cancel = CancellationToken::new();
+    let done = (Mutex::new(false), Condvar::new());
 
     std::thread::scope(|scope| {
         let worker = {
             let cancel = cancel.clone();
+            let done = &done;
             scope.spawn(move || {
+                let _notify = NotifyOnDrop { done };
                 debug!("Entering detached Rust execution");
                 let res = run_with(cancel, job).unwrap_or_else(|cancelled| Err(cancelled.into()));
                 debug!("Exiting detached Rust execution");
@@ -59,8 +79,22 @@ fn detach_io<T: Send>(
             })
         };
 
-        while !worker.is_finished() {
-            py.detach(|| std::thread::sleep(SIGNAL_CHECK_INTERVAL));
+        loop {
+            let finished = py.detach(|| {
+                let (lock, cvar) = &done;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    return true;
+                }
+                let (guard, _) = cvar
+                    .wait_timeout(guard, SIGNAL_CHECK_INTERVAL)
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard
+            });
+
+            if finished {
+                break;
+            }
 
             if let Err(err) = py.check_signals() {
                 cancel.cancel();
@@ -76,6 +110,20 @@ fn detach_io<T: Send>(
             Err(panic) => std::panic::resume_unwind(panic),
         }
     })
+}
+
+fn parse_merge_threshold(
+    merge_edge_threshold: Option<usize>,
+    merge_edge_threshold_relative: Option<f64>,
+) -> PyResult<Option<ThresholdOptions>> {
+    match (merge_edge_threshold, merge_edge_threshold_relative) {
+        (Some(_), Some(_)) => Err(PyValueError::new_err(
+            "`merge_edge_threshold` and `merge_edge_threshold_relative` cannot both be used at the same time",
+        )),
+        (Some(v), None) => Ok(Some(ThresholdOptions::Absolute(v))),
+        (None, Some(v)) => Ok(Some(ThresholdOptions::Relative(v))),
+        (None, None) => Ok(None),
+    }
 }
 
 ///
@@ -396,16 +444,8 @@ pub fn run_leiden(
     merge_edge_threshold: Option<usize>,
     merge_edge_threshold_relative: Option<f64>,
 ) -> PyResult<(usize, f64)> {
-    let merge_threshold = match (merge_edge_threshold, merge_edge_threshold_relative) {
-        (Some(_), Some(_)) => {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "`merge_edge_threshold` and `merge_edge_threshold_relative` cannot both be used at the same time",
-            ));
-        }
-        (Some(v), None) => Some(ThresholdOptions::Absolute(v)),
-        (None, Some(v)) => Some(ThresholdOptions::Relative(v)),
-        (None, None) => None,
-    };
+    let merge_threshold =
+        parse_merge_threshold(merge_edge_threshold, merge_edge_threshold_relative)?;
 
     detach_io(py, || {
         let (umi_mapping, graph) =
@@ -431,4 +471,124 @@ pub fn run_leiden(
 
         Ok((node_partition.num_partitions(), wp_graph.quality()))
     })
+}
+
+/// Finds community partitioning using the Leiden algorithm on an in-memory edge list.
+///
+/// # Arguments
+/// * `umi1` - 1-D uint64 numpy array with the 2-bit-encoded `umi1` of each edge.
+/// * `umi2` - 1-D uint64 numpy array with the 2-bit-encoded `umi2` of each edge. Must have the
+///   same length as `umi1`.
+/// * `resolution` - Resolution to use in the modularity quality function. Larger values tend to
+///   yield smaller communities.
+/// * `max_iteration` - Maximum number of iterations to perform. In most cases the algorithm
+///   converges and stops by itself.
+/// * `randomness` - Randomness of node transitions. Low values favor moves maximizing the
+///   quality, while higher values allow suboptimal moves, making it easier to avoid local
+///   minima at the cost of convergence speed. Default value is 0.1.
+/// * `seed` - Seed to use in the random generator.
+/// * `merge_edge_threshold` - Merge communities when their connecting edge count exceeds this
+///   absolute threshold. Cannot be used together with `merge_edge_threshold_relative`.
+/// * `merge_edge_threshold_relative` - Merge communities when their connecting edge count relative
+///   to the number of nodes in the smallest community exceeds this threshold. Cannot be used
+///   together with `merge_edge_threshold`.
+///
+/// Merging is only applied when the algorithm converges, not when it is stopped by `max_iteration`.
+///
+/// # Returns
+/// A dict of two equally long 1-D uint64 numpy arrays, with one entry per distinct UMI:
+/// * `umis` - The UMIs.
+/// * `partitions` - The id of the community partition of each UMI.
+///
+/// The entries are in a deterministic order that does not depend on the order or orientation of
+/// the input edges, but they are not sorted by UMI.
+///
+/// # Raises
+/// * `ValueError` - If `umi1` and `umi2` have different lengths, or if both
+///   `merge_edge_threshold` and `merge_edge_threshold_relative` are provided.
+#[pyfunction(signature = (
+    umi1,
+    umi2,
+    resolution,
+    max_iteration=None,
+    randomness=0.1,
+    seed=None,
+    merge_edge_threshold=None,
+    merge_edge_threshold_relative=None
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn run_leiden_from_edges<'py>(
+    py: Python<'py>,
+    umi1: PyReadonlyArray1<'py, u64>,
+    umi2: PyReadonlyArray1<'py, u64>,
+    resolution: f64,
+    max_iteration: Option<usize>,
+    randomness: f64,
+    seed: Option<u64>,
+    merge_edge_threshold: Option<usize>,
+    merge_edge_threshold_relative: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let merge_threshold =
+        parse_merge_threshold(merge_edge_threshold, merge_edge_threshold_relative)?;
+
+    let (umi1, umi2) = (umi1.as_array(), umi2.as_array());
+    if umi1.len() != umi2.len() {
+        return Err(PyValueError::new_err(format!(
+            "umi1 and umi2 must have the same length, got {} and {}",
+            umi1.len(),
+            umi2.len(),
+        )));
+    }
+    // Canonicalize endpoint orientation while copying under the GIL so the graph
+    // construction below is independent of both row order and edge direction.
+    let mut umi_pairs: Vec<(usize, usize)> = umi1
+        .iter()
+        .zip(umi2.iter())
+        .map(|(&a, &b)| {
+            let (a, b) = (a as usize, b as usize);
+            (a.min(b), a.max(b))
+        })
+        .collect();
+
+    let (umis, partitions) = detach_io(py, || {
+        if umi_pairs.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        umi_pairs.par_sort_unstable();
+        checkpoint();
+
+        let umi_mapping = UmiToNodeIndexMapping::from_umi_pairs(umi_pairs.iter().copied());
+        let num_nodes = umi_mapping.get_num_of_nodes();
+        let edges = umi_mapping.map_umi_pair_iterator_to_edge(umi_pairs);
+        let graph = Graph::<usize>::from_edges(edges, num_nodes);
+        checkpoint();
+
+        let partition = LeidenNodePartitioning::initialize_with_singlet_partitions(num_nodes);
+        let quality_function = Modularity::new(resolution, graph.get_total_edge_weight());
+        let mut wp_graph =
+            WeightedPartitionedGraph::new(graph, partition, quality_function, None, seed);
+
+        leiden(&mut wp_graph, randomness, max_iteration, merge_threshold);
+
+        let node_partition = FastNodePartitioning::initialize_from_partitions(
+            wp_graph.get_ancestor_to_partition_map(),
+        );
+        let umis: Vec<u64> = (0..num_nodes)
+            .map(|node_id| umi_mapping.map_node_index_to_umi(node_id) as u64)
+            .collect();
+        let partitions: Vec<u64> = node_partition
+            .get_node_to_partition_map()
+            .iter()
+            .map(|&p| p as u64)
+            .collect();
+
+        Ok((umis, partitions))
+    })?;
+
+    let out = PyDict::new(py);
+    out.set_item("umis", umis.into_pyarray(py))?;
+    out.set_item("partitions", partitions.into_pyarray(py))?;
+
+    Ok(out)
 }

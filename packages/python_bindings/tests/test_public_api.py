@@ -9,6 +9,7 @@ def test_public_api() -> None:
         "run_connected_components",
         "run_label_propagation",
         "run_leiden",
+        "run_leiden_from_edges",
         "run_hybrid_community_detection",
         "run_edgelist",
         "encode_dna_2bit",

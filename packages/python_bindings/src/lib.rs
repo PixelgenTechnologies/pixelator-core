@@ -37,6 +37,9 @@ mod pixelator_core_py {
     use super::graph::run_leiden;
 
     #[pymodule_export]
+    use super::graph::run_leiden_from_edges;
+
+    #[pymodule_export]
     use super::graph::run_hybrid_community_detection;
 
     #[pymodule_export]
