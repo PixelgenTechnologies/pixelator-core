@@ -126,6 +126,46 @@ fn parse_merge_threshold(
     }
 }
 
+fn extract_umi_pairs(
+    umi1: PyReadonlyArray1<'_, u64>,
+    umi2: PyReadonlyArray1<'_, u64>,
+) -> PyResult<Vec<(usize, usize)>> {
+    let (umi1, umi2) = (umi1.as_array(), umi2.as_array());
+    if umi1.len() != umi2.len() {
+        return Err(PyValueError::new_err(format!(
+            "umi1 and umi2 must have the same length, got {} and {}",
+            umi1.len(),
+            umi2.len(),
+        )));
+    }
+    // Canonicalize endpoint orientation under the GIL so graph construction is
+    // independent of both row order and edge direction.
+    Ok(umi1
+        .iter()
+        .zip(umi2.iter())
+        .map(|(&a, &b)| {
+            let (a, b) = (a as usize, b as usize);
+            (a.min(b), a.max(b))
+        })
+        .collect())
+}
+
+fn build_graph_from_umi_pairs(mut umi_pairs: Vec<(usize, usize)>) -> (Vec<u64>, Graph<usize>) {
+    umi_pairs.par_sort_unstable();
+    checkpoint();
+
+    let umi_mapping = UmiToNodeIndexMapping::from_umi_pairs(umi_pairs.iter().copied());
+    let num_nodes = umi_mapping.get_num_of_nodes();
+    let edges = umi_mapping.map_umi_pair_iterator_to_edge(umi_pairs);
+    let graph = Graph::<usize>::from_edges(edges, num_nodes);
+    checkpoint();
+
+    let umis: Vec<u64> = (0..num_nodes)
+        .map(|node_id| umi_mapping.map_node_index_to_umi(node_id) as u64)
+        .collect();
+    (umis, graph)
+}
+
 ///
 /// Finds graph statistics from an edge list stored in a Parquet file.
 ///
@@ -304,8 +344,8 @@ pub fn run_hybrid_community_detection(
 /// * `components` - The id of the connected component of each UMI. Ids are `0..n_components`
 ///   and carry no meaning beyond telling components apart.
 ///
-/// The entries are in a deterministic order that does not depend on the order of the input
-/// edges, but they are not sorted by UMI.
+/// The entries are in a deterministic order that does not depend on the order or orientation of
+/// the input edges, but they are not sorted by UMI.
 ///
 /// # Raises
 /// * `ValueError` - If `umi1` and `umi2` have different lengths.
@@ -315,31 +355,10 @@ pub fn run_connected_components<'py>(
     umi1: PyReadonlyArray1<'py, u64>,
     umi2: PyReadonlyArray1<'py, u64>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (umi1, umi2) = (umi1.as_array(), umi2.as_array());
-    if umi1.len() != umi2.len() {
-        return Err(PyValueError::new_err(format!(
-            "umi1 and umi2 must have the same length, got {} and {}",
-            umi1.len(),
-            umi2.len(),
-        )));
-    }
-    let mut umi_pairs: Vec<(usize, usize)> = umi1
-        .iter()
-        .zip(umi2.iter())
-        .map(|(&umi1, &umi2)| (umi1 as usize, umi2 as usize))
-        .collect();
+    let umi_pairs = extract_umi_pairs(umi1, umi2)?;
     let (umis, components) = detach_io(py, || {
-        umi_pairs.par_sort_unstable(); // Makes result deterministic
-
-        let umi_mapping = UmiToNodeIndexMapping::from_umi_pairs(umi_pairs.iter().copied());
-        let num_nodes = umi_mapping.get_num_of_nodes();
-        let edges = umi_mapping.map_umi_pair_iterator_to_edge(umi_pairs);
-        let graph = Graph::<usize>::from_edges(edges, num_nodes);
-
-        let umis: Vec<u64> = (0..num_nodes)
-            .map(|node_id| umi_mapping.map_node_index_to_umi(node_id) as u64)
-            .collect();
-        let components: Vec<usize> = graph.connected_components();
+        let (umis, graph) = build_graph_from_umi_pairs(umi_pairs);
+        let components = graph.connected_components();
         Ok((umis, components))
     })?;
 
@@ -530,41 +549,16 @@ pub fn run_leiden_from_edges<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let merge_threshold =
         parse_merge_threshold(merge_edge_threshold, merge_edge_threshold_relative)?;
-
-    let (umi1, umi2) = (umi1.as_array(), umi2.as_array());
-    if umi1.len() != umi2.len() {
-        return Err(PyValueError::new_err(format!(
-            "umi1 and umi2 must have the same length, got {} and {}",
-            umi1.len(),
-            umi2.len(),
-        )));
-    }
-    // Canonicalize endpoint orientation while copying under the GIL so the graph
-    // construction below is independent of both row order and edge direction.
-    let mut umi_pairs: Vec<(usize, usize)> = umi1
-        .iter()
-        .zip(umi2.iter())
-        .map(|(&a, &b)| {
-            let (a, b) = (a as usize, b as usize);
-            (a.min(b), a.max(b))
-        })
-        .collect();
+    let umi_pairs = extract_umi_pairs(umi1, umi2)?;
 
     let (umis, partitions) = detach_io(py, || {
         if umi_pairs.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
 
-        umi_pairs.par_sort_unstable();
-        checkpoint();
-
-        let umi_mapping = UmiToNodeIndexMapping::from_umi_pairs(umi_pairs.iter().copied());
-        let num_nodes = umi_mapping.get_num_of_nodes();
-        let edges = umi_mapping.map_umi_pair_iterator_to_edge(umi_pairs);
-        let graph = Graph::<usize>::from_edges(edges, num_nodes);
-        checkpoint();
-
-        let partition = LeidenNodePartitioning::initialize_with_singlet_partitions(num_nodes);
+        let (umis, graph) = build_graph_from_umi_pairs(umi_pairs);
+        let partition =
+            LeidenNodePartitioning::initialize_with_singlet_partitions(graph.get_num_nodes());
         let quality_function = Modularity::new(resolution, graph.get_total_edge_weight());
         let mut wp_graph =
             WeightedPartitionedGraph::new(graph, partition, quality_function, None, seed);
@@ -574,9 +568,6 @@ pub fn run_leiden_from_edges<'py>(
         let node_partition = FastNodePartitioning::initialize_from_partitions(
             wp_graph.get_ancestor_to_partition_map(),
         );
-        let umis: Vec<u64> = (0..num_nodes)
-            .map(|node_id| umi_mapping.map_node_index_to_umi(node_id) as u64)
-            .collect();
         let partitions: Vec<u64> = node_partition
             .get_node_to_partition_map()
             .iter()
