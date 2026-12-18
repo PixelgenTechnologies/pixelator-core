@@ -1,9 +1,14 @@
 use log::debug;
 
 use crate::common::cancellation::checkpoint;
-use crate::common::node_partitioning::NodePartitioning;
+use crate::common::graph::Graph;
+use crate::common::node_partitioning::{
+    FastNodePartitioning, LeidenNodePartitioning, NodePartitioning,
+};
+use crate::common::types::PartitionId;
 use crate::common::utils::NodeQueue;
 use crate::leiden::quality::QualityMetrics;
+use crate::leiden::quality::modularity::Modularity;
 use crate::leiden::weighted_partitioned_graph::{
     AggregateOptions, PartitionedGraphStatistics, WeightedPartitionedGraph,
 };
@@ -59,6 +64,58 @@ pub fn leiden<Q: QualityMetrics>(
     let statistics = wp_graph.get_statistics();
     debug!("Leiden algorithm finished");
     statistics
+}
+
+/// Settings for [`leiden_community_detection`].
+pub struct LeidenOptions {
+    /// Resolution of the modularity quality function. Larger values give smaller communities.
+    pub resolution: f64,
+    /// Randomness of node moves during refinement. Low values favour moves that maximise the
+    /// quality, while higher values allow suboptimal moves, which helps escape local optima at
+    /// the cost of slower convergence.
+    pub randomness: f64,
+    /// Stop after this many iterations. If `None`, run until the partitioning converges.
+    pub max_iteration: Option<usize>,
+    /// Seed for the random number generator. If `None`, seed 0 is used.
+    pub seed: Option<u64>,
+    /// Merge strongly connected communities once the partitioning has converged. Not applied
+    /// when the run is stopped by `max_iteration`.
+    pub merge_threshold: Option<ThresholdOptions>,
+}
+
+/// Finds communities in `graph` with the Leiden algorithm, optimising modularity.
+///
+/// `initial_partition`, if given, must have one entry per node of `graph` and gives the
+/// community each node starts in. Nodes that share an id start in the same community. If
+/// `None`, every node starts in its own community.
+///
+/// Returns the community of each node of `graph`, and the modularity of that partitioning.
+/// Community ids carry no meaning beyond telling communities apart.
+pub fn leiden_community_detection(
+    graph: Graph<usize>,
+    initial_partition: Option<Vec<PartitionId>>,
+    options: LeidenOptions,
+) -> (FastNodePartitioning, f64) {
+    let partition = match initial_partition {
+        Some(partition) => LeidenNodePartitioning::initialize_from_partitions(partition),
+        None => LeidenNodePartitioning::initialize_with_singlet_partitions(graph.get_num_nodes()),
+    };
+    let quality_function = Modularity::new(options.resolution, graph.get_total_edge_weight());
+    let mut wp_graph =
+        WeightedPartitionedGraph::new(graph, partition, quality_function, None, options.seed);
+
+    leiden(
+        &mut wp_graph,
+        options.randomness,
+        options.max_iteration,
+        options.merge_threshold,
+    );
+
+    // After aggregation the partitioning refers to aggregated nodes, so map it back to the
+    // nodes of the input graph.
+    let node_partition =
+        FastNodePartitioning::initialize_from_partitions(wp_graph.get_ancestor_to_partition_map());
+    (node_partition, wp_graph.quality())
 }
 
 fn move_nodes_fast<Q: QualityMetrics>(wp_graph: &mut WeightedPartitionedGraph<Q>) -> f64 {
@@ -545,5 +602,46 @@ mod tests {
                 + 1,
             result_partition.num_partitions()
         );
+    }
+
+    #[test]
+    fn test_leiden_community_detection_disconnected_graph() {
+        //    2      5
+        //   / \    / \
+        //  0 - 1  3 - 4
+        let edges = vec![(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3)];
+        let graph = Graph::<usize>::from_edges(edges_from_tuples(edges), 6);
+        let options = LeidenOptions {
+            resolution: 1.0,
+            randomness: 0.1,
+            max_iteration: None,
+            seed: Some(42),
+            merge_threshold: None,
+        };
+
+        let (partitioning, quality) = leiden_community_detection(graph, None, options);
+        let p = partitioning.get_node_to_partition_map();
+
+        assert_eq!(p.len(), 6);
+        assert!(p[0] == p[1] && p[1] == p[2]);
+        assert!(p[3] == p[4] && p[4] == p[5]);
+        assert_ne!(p[0], p[3]);
+        assert!(quality > 0.0);
+    }
+
+    #[test]
+    fn test_leiden_community_detection_empty_graph() {
+        let graph = Graph::<usize>::from_edges(std::iter::empty(), 0);
+        let options = LeidenOptions {
+            resolution: 1.0,
+            randomness: 0.1,
+            max_iteration: None,
+            seed: None,
+            merge_threshold: None,
+        };
+
+        let (partitioning, _) = leiden_community_detection(graph, None, options);
+
+        assert!(partitioning.get_node_to_partition_map().is_empty());
     }
 }
