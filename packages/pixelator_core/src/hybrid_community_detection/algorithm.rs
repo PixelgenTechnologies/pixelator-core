@@ -33,7 +33,7 @@ use log::debug;
 /// * `refine_partitions` — If true, aggregate with [`AggregateOptions::OnlyWellConnected`]
 ///   using `randomness` between FLP and Leiden. If false, aggregate with [`AggregateOptions::All`]
 ///   instead (each partition becomes a single node).
-/// * `multiplet_recovery` — If true, run [`leiden`] on the aggregated graph. If false, skip
+/// * `multiplet_recovery` — If true, run Leiden on the aggregated graph. If false, skip
 ///   Leiden; `post_leiden_statistics` then reflects the aggregated state without a Leiden pass.
 ///
 /// # Returns

@@ -5,13 +5,9 @@ use pixelator_core::fast_label_propagation::strategies::{
 };
 use std::path::PathBuf;
 
-use pixelator_core::common::node_partitioning::{
-    FastNodePartitioning, LeidenNodePartitioning, NodePartitioning,
-};
+use pixelator_core::common::node_partitioning::{FastNodePartitioning, NodePartitioning};
 use pixelator_core::fast_label_propagation::algorithm::fast_label_propagation;
-use pixelator_core::leiden::algorithm::leiden;
-use pixelator_core::leiden::quality::modularity::Modularity;
-use pixelator_core::leiden::weighted_partitioned_graph::WeightedPartitionedGraph;
+use pixelator_core::leiden::algorithm::{LeidenOptions, leiden_community_detection};
 
 fn parquet_path(file_name: &str) -> PathBuf {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -49,7 +45,7 @@ fn mem_fast_label_propagation(bencher: Bencher) {
         });
 }
 
-/// Peak extra heap during Leiden; graph load and setup are not counted.
+/// Peak extra heap during Leiden; graph load is not counted.
 #[divan::bench(sample_count = 1, sample_size = 1)]
 fn mem_leiden_modularity(bencher: Bencher) {
     let path = parquet_path("mix_40cells_1pc.parquet");
@@ -57,12 +53,15 @@ fn mem_leiden_modularity(bencher: Bencher) {
         path.to_str().expect("Failed to convert PathBuf to &str"),
     );
     drop(_umi_mapping);
-    let partitioning =
-        LeidenNodePartitioning::initialize_with_singlet_partitions(graph.get_num_nodes());
-    let quality = Modularity::new(0.1, graph.get_total_edge_weight());
-    let wp_graph = WeightedPartitionedGraph::new(graph, partitioning, quality, None, None);
+    let options = LeidenOptions {
+        resolution: 0.1,
+        randomness: 1.0,
+        max_iteration: None,
+        seed: None,
+        merge_threshold: None,
+    };
 
     bencher
-        .with_inputs(|| wp_graph.clone())
-        .bench_local_refs(|wp_graph| leiden(wp_graph, 1.0, None, None));
+        .with_inputs(|| graph.clone())
+        .bench_local_values(|graph| leiden_community_detection(graph, None, options));
 }

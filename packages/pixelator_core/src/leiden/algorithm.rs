@@ -9,64 +9,17 @@ use crate::common::types::PartitionId;
 use crate::common::utils::NodeQueue;
 use crate::leiden::quality::QualityMetrics;
 use crate::leiden::quality::modularity::Modularity;
-use crate::leiden::weighted_partitioned_graph::{
-    AggregateOptions, PartitionedGraphStatistics, WeightedPartitionedGraph,
-};
+use crate::leiden::weighted_partitioned_graph::{AggregateOptions, WeightedPartitionedGraph};
 use std::cmp::min;
 
-pub fn leiden<Q: QualityMetrics>(
-    wp_graph: &mut WeightedPartitionedGraph<Q>,
-    randomness: f64,
-    max_iteration: Option<usize>,
-    threshold_options: Option<ThresholdOptions>,
-) -> PartitionedGraphStatistics {
-    let mut it = 0;
-    debug!("Starting Leiden algorithm");
-    let converged = loop {
-        checkpoint();
-        if let Some(max_iteration) = max_iteration
-            && it >= max_iteration
-        {
-            wp_graph.aggregate(AggregateOptions::All);
-            wp_graph.normalize_partition();
-            break false;
-        }
-
-        debug!("Moving nodes fast (iteration {})", it);
-        let delta = move_nodes_fast(wp_graph);
-        debug!(
-            "it={}, delta={}, #partitions={}, #nodes={}",
-            it,
-            delta,
-            wp_graph.get_partitioning().num_partitions(),
-            wp_graph.get_graph().get_num_nodes()
-        );
-
-        if wp_graph.get_partitioning().num_partitions() == wp_graph.get_graph().get_num_nodes() {
-            break true;
-        }
-
-        debug!("Aggregating graph (iteration {})", it);
-        wp_graph.aggregate(AggregateOptions::OnlyWellConnected(randomness));
-        debug!("Normalizing partition (iteration {})", it);
-        wp_graph.normalize_partition();
-
-        it += 1;
-    };
-
-    // Merging is skipped when the algorithm was stopped by `max_iteration`.
-    if converged && let Some(threshold_options) = threshold_options {
-        debug!("Merging highly connected nodes");
-        merge_highly_connected_nodes(wp_graph, threshold_options);
-    }
-
-    debug!("Getting statistics");
-    let statistics = wp_graph.get_statistics();
-    debug!("Leiden algorithm finished");
-    statistics
+#[derive(Clone, Copy)]
+pub enum ThresholdOptions {
+    Absolute(usize),
+    Relative(f64),
 }
 
 /// Settings for [`leiden_community_detection`].
+#[derive(Clone, Copy)]
 pub struct LeidenOptions {
     /// Resolution of the modularity quality function. Larger values give smaller communities.
     pub resolution: f64,
@@ -118,6 +71,55 @@ pub fn leiden_community_detection(
     (node_partition, wp_graph.quality())
 }
 
+pub(crate) fn leiden<Q: QualityMetrics>(
+    wp_graph: &mut WeightedPartitionedGraph<Q>,
+    randomness: f64,
+    max_iteration: Option<usize>,
+    threshold_options: Option<ThresholdOptions>,
+) {
+    let mut it = 0;
+    debug!("Starting Leiden algorithm");
+    let converged = loop {
+        checkpoint();
+        if let Some(max_iteration) = max_iteration
+            && it >= max_iteration
+        {
+            wp_graph.aggregate(AggregateOptions::All);
+            wp_graph.normalize_partition();
+            break false;
+        }
+
+        debug!("Moving nodes fast (iteration {})", it);
+        let delta = move_nodes_fast(wp_graph);
+        debug!(
+            "it={}, delta={}, #partitions={}, #nodes={}",
+            it,
+            delta,
+            wp_graph.get_partitioning().num_partitions(),
+            wp_graph.get_graph().get_num_nodes()
+        );
+
+        if wp_graph.get_partitioning().num_partitions() == wp_graph.get_graph().get_num_nodes() {
+            break true;
+        }
+
+        debug!("Aggregating graph (iteration {})", it);
+        wp_graph.aggregate(AggregateOptions::OnlyWellConnected(randomness));
+        debug!("Normalizing partition (iteration {})", it);
+        wp_graph.normalize_partition();
+
+        it += 1;
+    };
+
+    // Merging is skipped when the algorithm was stopped by `max_iteration`.
+    if converged && let Some(threshold_options) = threshold_options {
+        debug!("Merging highly connected nodes");
+        merge_highly_connected_nodes(wp_graph, threshold_options);
+    }
+
+    debug!("Leiden algorithm finished");
+}
+
 fn move_nodes_fast<Q: QualityMetrics>(wp_graph: &mut WeightedPartitionedGraph<Q>) -> f64 {
     let mut node_queue = NodeQueue::from((0..wp_graph.get_graph().get_num_nodes()).collect());
     let mut total_delta = 0.;
@@ -161,11 +163,6 @@ fn move_nodes_fast<Q: QualityMetrics>(wp_graph: &mut WeightedPartitionedGraph<Q>
         .rebuild_partition_to_node_map_if_stale();
 
     total_delta
-}
-
-pub enum ThresholdOptions {
-    Absolute(usize),
-    Relative(f64),
 }
 
 /// Merge nodes connected by strong edges
