@@ -3,30 +3,29 @@ use numpy::{IntoPyArray, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use rayon::prelude::*;
 
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use pixelator_core::common::cancellation::{checkpoint, run_with, CancellationToken};
 use pixelator_core::common::io::{
-    create_graph_and_umi_mapping_from_parquet_file, filter_out_crossing_edges_from_edge_list,
-    write_node_partitions_to_parquet,
+    create_graph_and_umi_mapping_from_parquet_file, create_graph_and_umi_mapping_from_umi_pairs,
+    filter_out_crossing_edges_from_edge_list, write_node_partitions_to_parquet,
 };
+use pixelator_core::common::types::{UMIPair, UMI};
 
-use pixelator_core::common::graph::{Graph, GraphProperties};
+use pixelator_core::common::graph::GraphProperties;
 use pixelator_core::common::node_indexing::UmiToNodeIndexMapping;
-use pixelator_core::common::node_partitioning::{
-    FastNodePartitioning, LeidenNodePartitioning, NodePartitioning,
-};
+use pixelator_core::common::node_partitioning::{FastNodePartitioning, NodePartitioning};
 use pixelator_core::fast_label_propagation::algorithm::fast_label_propagation;
 use pixelator_core::fast_label_propagation::strategies::{
     AssignmentStrategy, DefaultAssignmentStrategy,
 };
 use pixelator_core::hybrid_community_detection::algorithm::hybrid_community_detection;
-use pixelator_core::leiden::algorithm::{leiden, ThresholdOptions};
+use pixelator_core::leiden::algorithm::{
+    leiden_community_detection, LeidenOptions, ThresholdOptions,
+};
 use pixelator_core::leiden::quality::modularity::Modularity;
-use pixelator_core::leiden::weighted_partitioned_graph::WeightedPartitionedGraph;
 
 use log::debug;
 
@@ -129,7 +128,7 @@ fn parse_merge_threshold(
 fn extract_umi_pairs(
     umi1: PyReadonlyArray1<'_, u64>,
     umi2: PyReadonlyArray1<'_, u64>,
-) -> PyResult<Vec<(usize, usize)>> {
+) -> PyResult<Vec<UMIPair>> {
     let (umi1, umi2) = (umi1.as_array(), umi2.as_array());
     if umi1.len() != umi2.len() {
         return Err(PyValueError::new_err(format!(
@@ -138,32 +137,17 @@ fn extract_umi_pairs(
             umi2.len(),
         )));
     }
-    // Canonicalize endpoint orientation under the GIL so graph construction is
-    // independent of both row order and edge direction.
     Ok(umi1
         .iter()
         .zip(umi2.iter())
-        .map(|(&a, &b)| {
-            let (a, b) = (a as usize, b as usize);
-            (a.min(b), a.max(b))
-        })
+        .map(|(&a, &b)| (a as UMI, b as UMI))
         .collect())
 }
 
-fn build_graph_from_umi_pairs(mut umi_pairs: Vec<(usize, usize)>) -> (Vec<u64>, Graph<usize>) {
-    umi_pairs.par_sort_unstable();
-    checkpoint();
-
-    let umi_mapping = UmiToNodeIndexMapping::from_umi_pairs(umi_pairs.iter().copied());
-    let num_nodes = umi_mapping.get_num_of_nodes();
-    let edges = umi_mapping.map_umi_pair_iterator_to_edge(umi_pairs);
-    let graph = Graph::<usize>::from_edges(edges, num_nodes);
-    checkpoint();
-
-    let umis: Vec<u64> = (0..num_nodes)
+fn umis_by_node_index(umi_mapping: &UmiToNodeIndexMapping) -> Vec<u64> {
+    (0..umi_mapping.get_num_of_nodes())
         .map(|node_id| umi_mapping.map_node_index_to_umi(node_id) as u64)
-        .collect();
-    (umis, graph)
+        .collect()
 }
 
 ///
@@ -357,9 +341,9 @@ pub fn run_connected_components<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let umi_pairs = extract_umi_pairs(umi1, umi2)?;
     let (umis, components) = detach_io(py, || {
-        let (umis, graph) = build_graph_from_umi_pairs(umi_pairs);
+        let (umi_mapping, graph) = create_graph_and_umi_mapping_from_umi_pairs::<usize>(umi_pairs);
         let components = graph.connected_components();
-        Ok((umis, components))
+        Ok((umis_by_node_index(&umi_mapping), components))
     })?;
 
     let out = PyDict::new(py);
@@ -466,29 +450,23 @@ pub fn run_leiden(
     let merge_threshold =
         parse_merge_threshold(merge_edge_threshold, merge_edge_threshold_relative)?;
 
+    let options = LeidenOptions {
+        resolution,
+        randomness,
+        max_iteration,
+        seed,
+        merge_threshold,
+    };
+
     detach_io(py, || {
         let (umi_mapping, graph) =
             create_graph_and_umi_mapping_from_parquet_file::<usize>(parquet_file);
         checkpoint();
 
-        let partition = if let Some(node_partition_map) = partition {
-            LeidenNodePartitioning::initialize_from_partitions(node_partition_map)
-        } else {
-            LeidenNodePartitioning::initialize_with_singlet_partitions(graph.get_num_nodes())
-        };
-        let quality_function = Modularity::new(resolution, graph.get_total_edge_weight());
-
-        let mut wp_graph =
-            WeightedPartitionedGraph::new(graph, partition, quality_function, None, seed);
-
-        leiden(&mut wp_graph, randomness, max_iteration, merge_threshold);
-
-        let node_partition = FastNodePartitioning::initialize_from_partitions(
-            wp_graph.get_ancestor_to_partition_map(),
-        );
+        let (node_partition, quality) = leiden_community_detection(graph, partition, options);
         write_node_partitions_to_parquet(output, &node_partition, &umi_mapping, None)?;
 
-        Ok((node_partition.num_partitions(), wp_graph.quality()))
+        Ok((node_partition.num_partitions(), quality))
     })
 }
 
@@ -549,32 +527,25 @@ pub fn run_leiden_from_edges<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let merge_threshold =
         parse_merge_threshold(merge_edge_threshold, merge_edge_threshold_relative)?;
+    let options = LeidenOptions {
+        resolution,
+        randomness,
+        max_iteration,
+        seed,
+        merge_threshold,
+    };
     let umi_pairs = extract_umi_pairs(umi1, umi2)?;
 
     let (umis, partitions) = detach_io(py, || {
-        if umi_pairs.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-
-        let (umis, graph) = build_graph_from_umi_pairs(umi_pairs);
-        let partition =
-            LeidenNodePartitioning::initialize_with_singlet_partitions(graph.get_num_nodes());
-        let quality_function = Modularity::new(resolution, graph.get_total_edge_weight());
-        let mut wp_graph =
-            WeightedPartitionedGraph::new(graph, partition, quality_function, None, seed);
-
-        leiden(&mut wp_graph, randomness, max_iteration, merge_threshold);
-
-        let node_partition = FastNodePartitioning::initialize_from_partitions(
-            wp_graph.get_ancestor_to_partition_map(),
-        );
+        let (umi_mapping, graph) = create_graph_and_umi_mapping_from_umi_pairs::<usize>(umi_pairs);
+        let (node_partition, _) = leiden_community_detection(graph, None, options);
         let partitions: Vec<u64> = node_partition
             .get_node_to_partition_map()
             .iter()
             .map(|&p| p as u64)
             .collect();
 
-        Ok((umis, partitions))
+        Ok((umis_by_node_index(&umi_mapping), partitions))
     })?;
 
     let out = PyDict::new(py);
