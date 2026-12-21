@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["ThresholdOptions"],"fn":["leiden"]};
+window.SIDEBAR_ITEMS = {"enum":["ThresholdOptions"],"fn":["leiden_community_detection"],"struct":["LeidenOptions"]};
