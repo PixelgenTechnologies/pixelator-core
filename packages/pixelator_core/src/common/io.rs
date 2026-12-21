@@ -279,17 +279,14 @@ where
     write_record_batches_to_path(path, schema.clone(), record_batches, None)
 }
 
-pub fn create_graph_and_umi_mapping_from_parquet_file<T>(
-    parquet_file: &str,
-) -> (UmiToNodeIndexMapping, Graph<T>)
+fn create_graph_and_umi_mapping_from_pair_iter<T, I>(pairs: I) -> (UmiToNodeIndexMapping, Graph<T>)
 where
     T: EdgeWeight,
+    I: ExactSizeIterator<Item = UMIPair>,
 {
     info!("Creating UMI mapping and graph edges...");
-    let pairs = ParquetUMIPairIter::new(parquet_file).expect("Failed to create ParquetUMIPairIter");
     // Mean degree about 3, so the node count is near 2E/3.
-    let num_pairs = pairs.size_hint().0;
-    let mut umi_mapping = UmiToNodeIndexMapping::with_capacity(num_pairs.saturating_mul(2) / 3);
+    let mut umi_mapping = UmiToNodeIndexMapping::with_capacity(pairs.len().saturating_mul(2) / 3);
     let triplets: Vec<(NodeIdx, NodeIdx, T)> = pairs
         .map(|(src, dest)| {
             let (src, dest) = (
@@ -299,10 +296,12 @@ where
             (src.min(dest), src.max(dest), T::one())
         })
         .collect();
+    checkpoint();
 
     let num_nodes = umi_mapping.get_num_of_nodes();
     info!("Creating graph...");
     let graph = Graph::<T>::from_undirected_triplets(triplets, num_nodes);
+    checkpoint();
     info!(
         "Graph created with {} nodes, {} edge entries, total edge weight {}",
         graph.get_num_nodes(),
@@ -310,6 +309,16 @@ where
         graph.get_total_edge_weight()
     );
     (umi_mapping, graph)
+}
+
+pub fn create_graph_and_umi_mapping_from_parquet_file<T>(
+    parquet_file: &str,
+) -> (UmiToNodeIndexMapping, Graph<T>)
+where
+    T: EdgeWeight,
+{
+    let pairs = ParquetUMIPairIter::new(parquet_file).expect("Failed to create ParquetUMIPairIter");
+    create_graph_and_umi_mapping_from_pair_iter(pairs)
 }
 
 /// Builds a graph and its UMI mapping from an in-memory list of UMI pairs.
@@ -335,23 +344,7 @@ where
     umi_pairs.par_sort_unstable();
     checkpoint();
 
-    // Mean degree about 3, so the node count is near 2E/3.
-    let mut umi_mapping = UmiToNodeIndexMapping::with_capacity(umi_pairs.len() * 2 / 3);
-    let triplets: Vec<(NodeIdx, NodeIdx, T)> = umi_pairs
-        .into_iter()
-        .map(|(src, dest)| {
-            let (src, dest) = (
-                umi_mapping.get_or_insert(src),
-                umi_mapping.get_or_insert(dest),
-            );
-            (src.min(dest), src.max(dest), T::one())
-        })
-        .collect();
-
-    let num_nodes = umi_mapping.get_num_of_nodes();
-    let graph = Graph::<T>::from_undirected_triplets(triplets, num_nodes);
-    checkpoint();
-    (umi_mapping, graph)
+    create_graph_and_umi_mapping_from_pair_iter(umi_pairs.into_iter())
 }
 
 #[cfg(test)]
