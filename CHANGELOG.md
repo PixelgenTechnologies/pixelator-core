@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.0](https://github.com/PixelgenTechnologies/pixelator-core/compare/v4.0.0...v4.1.0) (2026-12-21)
+
+
+### Features
+
+* **python:** add in-memory run_leiden_from_edges binding ([#90](https://github.com/PixelgenTechnologies/pixelator-core/issues/90)) ([52c7d7e](https://github.com/PixelgenTechnologies/pixelator-core/commit/52c7d7e75f0f0ec13a5e95c6ee4f8c7a4eea575b))
+* **python:** add run_leiden_from_parquet alias for run_leiden ([#90](https://github.com/PixelgenTechnologies/pixelator-core/issues/90)) ([52c7d7e](https://github.com/PixelgenTechnologies/pixelator-core/commit/52c7d7e75f0f0ec13a5e95c6ee4f8c7a4eea575b))
+
+
+### Performance Improvements
+
+* **python:** eliminate 100 ms exit delay on short graph calls ([#90](https://github.com/PixelgenTechnologies/pixelator-core/issues/90)) ([52c7d7e](https://github.com/PixelgenTechnologies/pixelator-core/commit/52c7d7e75f0f0ec13a5e95c6ee4f8c7a4eea575b))
+
 ## [4.0.0](https://github.com/PixelgenTechnologies/pixelator-core/compare/v3.0.1...v4.0.0) (2026-12-10)
 
 
