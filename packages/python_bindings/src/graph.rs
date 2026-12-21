@@ -470,6 +470,49 @@ pub fn run_leiden(
     })
 }
 
+/// Finds community partitioning using the Leiden algorithm on an edge list stored in a Parquet
+/// file.
+///
+/// Alias for `run_leiden`; accepts the same arguments and returns the same
+/// `(n_partitions, quality)` tuple.
+#[pyfunction(signature = (
+    parquet_file,
+    resolution,
+    max_iteration=None,
+    partition=None,
+    output="node_partitions.parquet",
+    randomness=0.1,
+    seed=None,
+    merge_edge_threshold=None,
+    merge_edge_threshold_relative=None
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn run_leiden_from_parquet(
+    py: Python<'_>,
+    parquet_file: &str,
+    resolution: f64,
+    max_iteration: Option<usize>,
+    partition: Option<Vec<usize>>,
+    output: &str,
+    randomness: f64,
+    seed: Option<u64>,
+    merge_edge_threshold: Option<usize>,
+    merge_edge_threshold_relative: Option<f64>,
+) -> PyResult<(usize, f64)> {
+    run_leiden(
+        py,
+        parquet_file,
+        resolution,
+        max_iteration,
+        partition,
+        output,
+        randomness,
+        seed,
+        merge_edge_threshold,
+        merge_edge_threshold_relative,
+    )
+}
+
 /// Finds community partitioning using the Leiden algorithm on an in-memory edge list.
 ///
 /// # Arguments

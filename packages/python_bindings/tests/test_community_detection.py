@@ -38,6 +38,27 @@ def test_run_leiden(small_parquet_path: str, tmp_path: Path) -> None:
     assert pq.read_metadata(out).num_rows == n_nodes
 
 
+def test_run_leiden_from_parquet(small_parquet_path: str, tmp_path: Path) -> None:
+    out_leiden = tmp_path / "leiden.parquet"
+    out_parquet = tmp_path / "leiden_from_parquet.parquet"
+    expected = pixelator_core.run_leiden(
+        small_parquet_path,
+        resolution=1.0,
+        output=str(out_leiden),
+        randomness=0.1,
+        seed=42,
+    )
+    actual = pixelator_core.run_leiden_from_parquet(
+        small_parquet_path,
+        resolution=1.0,
+        output=str(out_parquet),
+        randomness=0.1,
+        seed=42,
+    )
+    assert actual == expected
+    assert pq.read_table(out_parquet).equals(pq.read_table(out_leiden))
+
+
 def test_run_leiden_with_absolute_merge_threshold(
     small_parquet_path: str, tmp_path: Path
 ) -> None:
