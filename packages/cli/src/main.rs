@@ -13,9 +13,7 @@ use pixelator_core::fast_label_propagation::algorithm::fast_label_propagation;
 use pixelator_core::fast_label_propagation::strategies::{
     AssignmentStrategy, DefaultAssignmentStrategy,
 };
-use pixelator_core::leiden::algorithm::leiden;
-use pixelator_core::leiden::quality::modularity::Modularity;
-use pixelator_core::leiden::weighted_partitioned_graph::WeightedPartitionedGraph;
+use pixelator_core::leiden::algorithm::{LeidenOptions, leiden_community_detection};
 
 use mimalloc::MiMalloc;
 
@@ -184,20 +182,18 @@ fn run_leiden(
     let start_time = Instant::now();
     let (mapping, graph) = create_graph_and_umi_mapping_from_parquet_file(parquet_file);
 
-    let node_partition =
-        NodePartitioning::initialize_with_singlet_partitions(graph.get_num_nodes());
-    let quality_function = Modularity::new(resolution, graph.get_total_edge_weight());
-    let mut wp_graph =
-        WeightedPartitionedGraph::new(graph, node_partition, quality_function, None, seed);
+    let options = LeidenOptions {
+        resolution,
+        randomness,
+        max_iteration: max_iterations,
+        seed,
+        merge_threshold: None,
+    };
+    let (node_partition, quality) = leiden_community_detection(graph, None, options);
+    debug!("{} partitions found", node_partition.num_partitions());
+    debug!("mod={}", quality);
 
-    leiden(&mut wp_graph, randomness, max_iterations, None);
-    debug!(
-        "{} partitions found",
-        wp_graph.get_partitioning().num_partitions()
-    );
-    debug!("mod={}", wp_graph.quality());
-
-    write_node_partitions_to_parquet(output, wp_graph.get_partitioning(), &mapping, Some(2048))?;
+    write_node_partitions_to_parquet(output, &node_partition, &mapping, Some(2048))?;
 
     info!(
         "Leiden finished in {:.2?} seconds",

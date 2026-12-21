@@ -8,15 +8,10 @@ use std::fs::File;
 use std::path::PathBuf;
 
 use pixelator_core::common::graph::Graph;
-use pixelator_core::common::node_partitioning::{
-    FastNodePartitioning, LeidenNodePartitioning, NodePartitioning,
-};
+use pixelator_core::common::node_partitioning::{FastNodePartitioning, NodePartitioning};
 use pixelator_core::common::types::Edge;
 use pixelator_core::fast_label_propagation::algorithm::fast_label_propagation;
-use pixelator_core::leiden::algorithm::leiden;
-use pixelator_core::leiden::quality::cpm::ConstantPottsModel;
-use pixelator_core::leiden::quality::modularity::Modularity;
-use pixelator_core::leiden::weighted_partitioned_graph::WeightedPartitionedGraph;
+use pixelator_core::leiden::algorithm::{LeidenOptions, leiden_community_detection};
 
 pub fn read_edges_from_csv(path: &str) -> impl Iterator<Item = Edge<usize>> {
     let file = File::open(path).expect("Failed to open CSV file");
@@ -68,16 +63,15 @@ fn load_graph_from_edgelist_csv() -> Graph<usize> {
     Graph::<usize>::from_edges(edges, 3000)
 }
 
-fn load_partitions_from_csv() -> LeidenNodePartitioning {
+fn load_partitions_from_csv() -> Vec<usize> {
     let mut partitions_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     partitions_path.push("test_data/sbm_graph_partitions.csv");
 
-    let partitions = read_partitions_from_csv(
+    read_partitions_from_csv(
         partitions_path
             .to_str()
             .expect("Failed to convert PathBuf to &str"),
-    );
-    LeidenNodePartitioning::initialize_from_partitions(partitions)
+    )
 }
 
 #[divan::bench(sample_count = 100)]
@@ -94,27 +88,21 @@ fn bench_fast_label_propagation(bencher: Bencher) {
     });
 }
 
-#[ignore]
-#[divan::bench(sample_count = 10)]
-fn bench_leiden_cpm(bencher: Bencher) {
-    let graph = load_graph_from_edgelist_csv();
-    let partitioning: LeidenNodePartitioning = load_partitions_from_csv();
-    let quality = ConstantPottsModel { resolution: 0.1 };
-    let randomness = 1.;
-    let wp_graph = WeightedPartitionedGraph::new(graph, partitioning, quality, None, None);
-
-    bencher.bench_local(move || leiden(&mut wp_graph.clone(), randomness, Some(200), None));
-}
-
 #[divan::bench(sample_count = 100)]
 fn bench_leiden_modularity(bencher: Bencher) {
     let graph = load_graph_from_edgelist_csv();
-    let partitioning: LeidenNodePartitioning = load_partitions_from_csv();
-    let quality = Modularity::new(0.1, graph.get_total_edge_weight());
-    let randomness = 1.;
-    let wp_graph = WeightedPartitionedGraph::new(graph, partitioning, quality, None, None);
+    let partitioning = load_partitions_from_csv();
+    let options = LeidenOptions {
+        resolution: 0.1,
+        randomness: 1.0,
+        max_iteration: None,
+        seed: None,
+        merge_threshold: None,
+    };
 
-    bencher.bench_local(move || leiden(&mut wp_graph.clone(), randomness, None, None));
+    bencher.bench_local(move || {
+        leiden_community_detection(graph.clone(), Some(partitioning.clone()), options)
+    });
 }
 
 #[divan::bench(sample_count = 3)]
@@ -126,11 +114,13 @@ fn bench_leiden_modularity_medium(bencher: Bencher) {
             .to_str()
             .expect("Failed to convert PathBuf to &str"),
     );
-    let partitioning =
-        LeidenNodePartitioning::initialize_with_singlet_partitions(graph.get_num_nodes());
-    let quality = Modularity::new(0.1, graph.get_total_edge_weight());
-    let randomness = 1.;
-    let wp_graph = WeightedPartitionedGraph::new(graph, partitioning, quality, None, None);
+    let options = LeidenOptions {
+        resolution: 0.1,
+        randomness: 1.0,
+        max_iteration: None,
+        seed: None,
+        merge_threshold: None,
+    };
 
-    bencher.bench_local(move || leiden(&mut wp_graph.clone(), randomness, None, None));
+    bencher.bench_local(move || leiden_community_detection(graph.clone(), None, options));
 }

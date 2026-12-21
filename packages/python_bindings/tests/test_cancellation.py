@@ -59,6 +59,14 @@ class _GilCheckHandler(logging.Handler):
             ),
         ),
         (
+            "run_leiden_from_edges",
+            lambda parquet_file, _tmp_path: pixelator_core.run_leiden_from_edges(
+                *inputs.edge_arrays(parquet_file),
+                resolution=1.0,
+                seed=42,
+            ),
+        ),
+        (
             "run_hybrid_community_detection",
             lambda parquet_file, tmp_path: (
                 pixelator_core.run_hybrid_community_detection(
@@ -181,6 +189,15 @@ _INTERRUPT_SCRIPT = textwrap.dedent(
     [
         "pixelator_core.run_label_propagation(parquet_file, output=output)",
         "pixelator_core.run_leiden(parquet_file, resolution=1.0, output=output)",
+        (
+            "import numpy as np, pyarrow.parquet as pq; "
+            "t = pq.read_table(parquet_file, columns=['umi1', 'umi2']); "
+            "pixelator_core.run_leiden_from_edges("
+            "t['umi1'].to_numpy().astype(np.uint64), "
+            "t['umi2'].to_numpy().astype(np.uint64), "
+            "resolution=1.0); "
+            "open(output, 'w').close()"
+        ),
         (
             "pixelator_core.run_hybrid_community_detection("
             "parquet_file, resolution=1.0, multiplet_recovery=True, output=output)"

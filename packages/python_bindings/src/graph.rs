@@ -3,29 +3,29 @@ use numpy::{IntoPyArray, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use rayon::prelude::*;
 
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use pixelator_core::common::cancellation::{checkpoint, run_with, CancellationToken};
 use pixelator_core::common::io::{
-    create_graph_and_umi_mapping_from_parquet_file, filter_out_crossing_edges_from_edge_list,
-    write_node_partitions_to_parquet,
+    create_graph_and_umi_mapping_from_parquet_file, create_graph_and_umi_mapping_from_umi_pairs,
+    filter_out_crossing_edges_from_edge_list, write_node_partitions_to_parquet,
 };
+use pixelator_core::common::types::{UMIPair, UMI};
 
-use pixelator_core::common::graph::{Graph, GraphProperties};
+use pixelator_core::common::graph::GraphProperties;
 use pixelator_core::common::node_indexing::UmiToNodeIndexMapping;
-use pixelator_core::common::node_partitioning::{
-    FastNodePartitioning, LeidenNodePartitioning, NodePartitioning,
-};
+use pixelator_core::common::node_partitioning::{FastNodePartitioning, NodePartitioning};
 use pixelator_core::fast_label_propagation::algorithm::fast_label_propagation;
 use pixelator_core::fast_label_propagation::strategies::{
     AssignmentStrategy, DefaultAssignmentStrategy,
 };
 use pixelator_core::hybrid_community_detection::algorithm::hybrid_community_detection;
-use pixelator_core::leiden::algorithm::{leiden, ThresholdOptions};
+use pixelator_core::leiden::algorithm::{
+    leiden_community_detection, LeidenOptions, ThresholdOptions,
+};
 use pixelator_core::leiden::quality::modularity::Modularity;
-use pixelator_core::leiden::weighted_partitioned_graph::WeightedPartitionedGraph;
 
 use log::debug;
 
@@ -36,22 +36,41 @@ use paste::paste;
 /// How often the calling thread wakes up to let Python handle signals such as Ctrl+C.
 const SIGNAL_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Guard that marks the worker finished and wakes the waiting thread on drop,
+/// including if the worker unwinds.
+struct NotifyOnDrop<'a> {
+    done: &'a (Mutex<bool>, Condvar),
+}
+
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.done;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *finished = true;
+        cvar.notify_one();
+    }
+}
+
 /// Runs `job` on a worker thread with the GIL released, and returns what it produced.
 ///
-/// Meanwhile the calling thread wakes up every [`SIGNAL_CHECK_INTERVAL`] to run Python's
-/// signal handlers. If one raises, e.g. `KeyboardInterrupt` on Ctrl+C, the worker's
-/// [`CancellationToken`] is cancelled, the worker is waited for, and the handler's exception is
-/// returned. The algorithms stop at their next [`checkpoint`](pixelator_core::common::cancellation::checkpoint).
+/// Meanwhile the calling thread wakes up every [`SIGNAL_CHECK_INTERVAL`] (or immediately when
+/// the worker finishes) to run Python's signal handlers. If one raises, e.g. `KeyboardInterrupt`
+/// on Ctrl+C, the worker's [`CancellationToken`] is cancelled, the worker is waited for, and the
+/// handler's exception is returned. The algorithms stop at their next
+/// [`checkpoint`](pixelator_core::common::cancellation::checkpoint).
 fn detach_io<T: Send>(
     py: Python<'_>,
     job: impl FnOnce() -> Result<T, Box<dyn std::error::Error + Send + Sync>> + Send,
 ) -> PyResult<T> {
     let cancel = CancellationToken::new();
+    let done = (Mutex::new(false), Condvar::new());
 
     std::thread::scope(|scope| {
         let worker = {
             let cancel = cancel.clone();
+            let done = &done;
             scope.spawn(move || {
+                let _notify = NotifyOnDrop { done };
                 debug!("Entering detached Rust execution");
                 let res = run_with(cancel, job).unwrap_or_else(|cancelled| Err(cancelled.into()));
                 debug!("Exiting detached Rust execution");
@@ -59,8 +78,22 @@ fn detach_io<T: Send>(
             })
         };
 
-        while !worker.is_finished() {
-            py.detach(|| std::thread::sleep(SIGNAL_CHECK_INTERVAL));
+        loop {
+            let finished = py.detach(|| {
+                let (lock, cvar) = &done;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    return true;
+                }
+                let (guard, _) = cvar
+                    .wait_timeout(guard, SIGNAL_CHECK_INTERVAL)
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard
+            });
+
+            if finished {
+                break;
+            }
 
             if let Err(err) = py.check_signals() {
                 cancel.cancel();
@@ -76,6 +109,45 @@ fn detach_io<T: Send>(
             Err(panic) => std::panic::resume_unwind(panic),
         }
     })
+}
+
+fn parse_merge_threshold(
+    merge_edge_threshold: Option<usize>,
+    merge_edge_threshold_relative: Option<f64>,
+) -> PyResult<Option<ThresholdOptions>> {
+    match (merge_edge_threshold, merge_edge_threshold_relative) {
+        (Some(_), Some(_)) => Err(PyValueError::new_err(
+            "`merge_edge_threshold` and `merge_edge_threshold_relative` cannot both be used at the same time",
+        )),
+        (Some(v), None) => Ok(Some(ThresholdOptions::Absolute(v))),
+        (None, Some(v)) => Ok(Some(ThresholdOptions::Relative(v))),
+        (None, None) => Ok(None),
+    }
+}
+
+fn extract_umi_pairs(
+    umi1: PyReadonlyArray1<'_, u64>,
+    umi2: PyReadonlyArray1<'_, u64>,
+) -> PyResult<Vec<UMIPair>> {
+    let (umi1, umi2) = (umi1.as_array(), umi2.as_array());
+    if umi1.len() != umi2.len() {
+        return Err(PyValueError::new_err(format!(
+            "umi1 and umi2 must have the same length, got {} and {}",
+            umi1.len(),
+            umi2.len(),
+        )));
+    }
+    Ok(umi1
+        .iter()
+        .zip(umi2.iter())
+        .map(|(&a, &b)| (a as UMI, b as UMI))
+        .collect())
+}
+
+fn umis_by_node_index(umi_mapping: &UmiToNodeIndexMapping) -> Vec<u64> {
+    (0..umi_mapping.get_num_of_nodes())
+        .map(|node_id| umi_mapping.map_node_index_to_umi(node_id) as u64)
+        .collect()
 }
 
 ///
@@ -256,8 +328,8 @@ pub fn run_hybrid_community_detection(
 /// * `components` - The id of the connected component of each UMI. Ids are `0..n_components`
 ///   and carry no meaning beyond telling components apart.
 ///
-/// The entries are in a deterministic order that does not depend on the order of the input
-/// edges, but they are not sorted by UMI.
+/// The entries are in a deterministic order that does not depend on the order or orientation of
+/// the input edges, but they are not sorted by UMI.
 ///
 /// # Raises
 /// * `ValueError` - If `umi1` and `umi2` have different lengths.
@@ -267,32 +339,11 @@ pub fn run_connected_components<'py>(
     umi1: PyReadonlyArray1<'py, u64>,
     umi2: PyReadonlyArray1<'py, u64>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (umi1, umi2) = (umi1.as_array(), umi2.as_array());
-    if umi1.len() != umi2.len() {
-        return Err(PyValueError::new_err(format!(
-            "umi1 and umi2 must have the same length, got {} and {}",
-            umi1.len(),
-            umi2.len(),
-        )));
-    }
-    let mut umi_pairs: Vec<(usize, usize)> = umi1
-        .iter()
-        .zip(umi2.iter())
-        .map(|(&umi1, &umi2)| (umi1 as usize, umi2 as usize))
-        .collect();
+    let umi_pairs = extract_umi_pairs(umi1, umi2)?;
     let (umis, components) = detach_io(py, || {
-        umi_pairs.par_sort_unstable(); // Makes result deterministic
-
-        let umi_mapping = UmiToNodeIndexMapping::from_umi_pairs(umi_pairs.iter().copied());
-        let num_nodes = umi_mapping.get_num_of_nodes();
-        let edges = umi_mapping.map_umi_pair_iterator_to_edge(umi_pairs);
-        let graph = Graph::<usize>::from_edges(edges, num_nodes);
-
-        let umis: Vec<u64> = (0..num_nodes)
-            .map(|node_id| umi_mapping.map_node_index_to_umi(node_id) as u64)
-            .collect();
-        let components: Vec<usize> = graph.connected_components();
-        Ok((umis, components))
+        let (umi_mapping, graph) = create_graph_and_umi_mapping_from_umi_pairs::<usize>(umi_pairs);
+        let components = graph.connected_components();
+        Ok((umis_by_node_index(&umi_mapping), components))
     })?;
 
     let out = PyDict::new(py);
@@ -396,15 +447,15 @@ pub fn run_leiden(
     merge_edge_threshold: Option<usize>,
     merge_edge_threshold_relative: Option<f64>,
 ) -> PyResult<(usize, f64)> {
-    let merge_threshold = match (merge_edge_threshold, merge_edge_threshold_relative) {
-        (Some(_), Some(_)) => {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "`merge_edge_threshold` and `merge_edge_threshold_relative` cannot both be used at the same time",
-            ));
-        }
-        (Some(v), None) => Some(ThresholdOptions::Absolute(v)),
-        (None, Some(v)) => Some(ThresholdOptions::Relative(v)),
-        (None, None) => None,
+    let merge_threshold =
+        parse_merge_threshold(merge_edge_threshold, merge_edge_threshold_relative)?;
+
+    let options = LeidenOptions {
+        resolution,
+        randomness,
+        max_iteration,
+        seed,
+        merge_threshold,
     };
 
     detach_io(py, || {
@@ -412,23 +463,137 @@ pub fn run_leiden(
             create_graph_and_umi_mapping_from_parquet_file::<usize>(parquet_file);
         checkpoint();
 
-        let partition = if let Some(node_partition_map) = partition {
-            LeidenNodePartitioning::initialize_from_partitions(node_partition_map)
-        } else {
-            LeidenNodePartitioning::initialize_with_singlet_partitions(graph.get_num_nodes())
-        };
-        let quality_function = Modularity::new(resolution, graph.get_total_edge_weight());
-
-        let mut wp_graph =
-            WeightedPartitionedGraph::new(graph, partition, quality_function, None, seed);
-
-        leiden(&mut wp_graph, randomness, max_iteration, merge_threshold);
-
-        let node_partition = FastNodePartitioning::initialize_from_partitions(
-            wp_graph.get_ancestor_to_partition_map(),
-        );
+        let (node_partition, quality) = leiden_community_detection(graph, partition, options);
         write_node_partitions_to_parquet(output, &node_partition, &umi_mapping, None)?;
 
-        Ok((node_partition.num_partitions(), wp_graph.quality()))
+        Ok((node_partition.num_partitions(), quality))
     })
+}
+
+/// Finds community partitioning using the Leiden algorithm on an edge list stored in a Parquet
+/// file.
+///
+/// Alias for `run_leiden`; accepts the same arguments and returns the same
+/// `(n_partitions, quality)` tuple.
+#[pyfunction(signature = (
+    parquet_file,
+    resolution,
+    max_iteration=None,
+    partition=None,
+    output="node_partitions.parquet",
+    randomness=0.1,
+    seed=None,
+    merge_edge_threshold=None,
+    merge_edge_threshold_relative=None
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn run_leiden_from_parquet(
+    py: Python<'_>,
+    parquet_file: &str,
+    resolution: f64,
+    max_iteration: Option<usize>,
+    partition: Option<Vec<usize>>,
+    output: &str,
+    randomness: f64,
+    seed: Option<u64>,
+    merge_edge_threshold: Option<usize>,
+    merge_edge_threshold_relative: Option<f64>,
+) -> PyResult<(usize, f64)> {
+    run_leiden(
+        py,
+        parquet_file,
+        resolution,
+        max_iteration,
+        partition,
+        output,
+        randomness,
+        seed,
+        merge_edge_threshold,
+        merge_edge_threshold_relative,
+    )
+}
+
+/// Finds community partitioning using the Leiden algorithm on an in-memory edge list.
+///
+/// # Arguments
+/// * `umi1` - 1-D uint64 numpy array with the 2-bit-encoded `umi1` of each edge.
+/// * `umi2` - 1-D uint64 numpy array with the 2-bit-encoded `umi2` of each edge. Must have the
+///   same length as `umi1`.
+/// * `resolution` - Resolution to use in the modularity quality function. Larger values tend to
+///   yield smaller communities.
+/// * `max_iteration` - Maximum number of iterations to perform. In most cases the algorithm
+///   converges and stops by itself.
+/// * `randomness` - Randomness of node transitions. Low values favor moves maximizing the
+///   quality, while higher values allow suboptimal moves, making it easier to avoid local
+///   minima at the cost of convergence speed. Default value is 0.1.
+/// * `seed` - Seed to use in the random generator.
+/// * `merge_edge_threshold` - Merge communities when their connecting edge count exceeds this
+///   absolute threshold. Cannot be used together with `merge_edge_threshold_relative`.
+/// * `merge_edge_threshold_relative` - Merge communities when their connecting edge count relative
+///   to the number of nodes in the smallest community exceeds this threshold. Cannot be used
+///   together with `merge_edge_threshold`.
+///
+/// Merging is only applied when the algorithm converges, not when it is stopped by `max_iteration`.
+///
+/// # Returns
+/// A dict of two equally long 1-D uint64 numpy arrays, with one entry per distinct UMI:
+/// * `umis` - The UMIs.
+/// * `partitions` - The id of the community partition of each UMI.
+///
+/// The entries are in a deterministic order that does not depend on the order or orientation of
+/// the input edges, but they are not sorted by UMI.
+///
+/// # Raises
+/// * `ValueError` - If `umi1` and `umi2` have different lengths, or if both
+///   `merge_edge_threshold` and `merge_edge_threshold_relative` are provided.
+#[pyfunction(signature = (
+    umi1,
+    umi2,
+    resolution,
+    max_iteration=None,
+    randomness=0.1,
+    seed=None,
+    merge_edge_threshold=None,
+    merge_edge_threshold_relative=None
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn run_leiden_from_edges<'py>(
+    py: Python<'py>,
+    umi1: PyReadonlyArray1<'py, u64>,
+    umi2: PyReadonlyArray1<'py, u64>,
+    resolution: f64,
+    max_iteration: Option<usize>,
+    randomness: f64,
+    seed: Option<u64>,
+    merge_edge_threshold: Option<usize>,
+    merge_edge_threshold_relative: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let merge_threshold =
+        parse_merge_threshold(merge_edge_threshold, merge_edge_threshold_relative)?;
+    let options = LeidenOptions {
+        resolution,
+        randomness,
+        max_iteration,
+        seed,
+        merge_threshold,
+    };
+    let umi_pairs = extract_umi_pairs(umi1, umi2)?;
+
+    let (umis, partitions) = detach_io(py, || {
+        let (umi_mapping, graph) = create_graph_and_umi_mapping_from_umi_pairs::<usize>(umi_pairs);
+        let (node_partition, _) = leiden_community_detection(graph, None, options);
+        let partitions: Vec<u64> = node_partition
+            .get_node_to_partition_map()
+            .iter()
+            .map(|&p| p as u64)
+            .collect();
+
+        Ok((umis_by_node_index(&umi_mapping), partitions))
+    })?;
+
+    let out = PyDict::new(py);
+    out.set_item("umis", umis.into_pyarray(py))?;
+    out.set_item("partitions", partitions.into_pyarray(py))?;
+
+    Ok(out)
 }

@@ -11,7 +11,9 @@ use log::info;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use parquet::file::properties::WriterProperties;
+use rayon::prelude::*;
 
+use crate::common::cancellation::checkpoint;
 use crate::common::graph::Graph;
 use crate::common::node_indexing::UmiToNodeIndexMapping;
 use crate::common::node_partitioning::NodePartitioning;
@@ -277,17 +279,14 @@ where
     write_record_batches_to_path(path, schema.clone(), record_batches, None)
 }
 
-pub fn create_graph_and_umi_mapping_from_parquet_file<T>(
-    parquet_file: &str,
-) -> (UmiToNodeIndexMapping, Graph<T>)
+fn create_graph_and_umi_mapping_from_pair_iter<T, I>(pairs: I) -> (UmiToNodeIndexMapping, Graph<T>)
 where
     T: EdgeWeight,
+    I: ExactSizeIterator<Item = UMIPair>,
 {
     info!("Creating UMI mapping and graph edges...");
-    let pairs = ParquetUMIPairIter::new(parquet_file).expect("Failed to create ParquetUMIPairIter");
     // Mean degree about 3, so the node count is near 2E/3.
-    let num_pairs = pairs.size_hint().0;
-    let mut umi_mapping = UmiToNodeIndexMapping::with_capacity(num_pairs.saturating_mul(2) / 3);
+    let mut umi_mapping = UmiToNodeIndexMapping::with_capacity(pairs.len().saturating_mul(2) / 3);
     let triplets: Vec<(NodeIdx, NodeIdx, T)> = pairs
         .map(|(src, dest)| {
             let (src, dest) = (
@@ -297,10 +296,12 @@ where
             (src.min(dest), src.max(dest), T::one())
         })
         .collect();
+    checkpoint();
 
     let num_nodes = umi_mapping.get_num_of_nodes();
     info!("Creating graph...");
     let graph = Graph::<T>::from_undirected_triplets(triplets, num_nodes);
+    checkpoint();
     info!(
         "Graph created with {} nodes, {} edge entries, total edge weight {}",
         graph.get_num_nodes(),
@@ -308,6 +309,42 @@ where
         graph.get_total_edge_weight()
     );
     (umi_mapping, graph)
+}
+
+pub fn create_graph_and_umi_mapping_from_parquet_file<T>(
+    parquet_file: &str,
+) -> (UmiToNodeIndexMapping, Graph<T>)
+where
+    T: EdgeWeight,
+{
+    let pairs = ParquetUMIPairIter::new(parquet_file).expect("Failed to create ParquetUMIPairIter");
+    create_graph_and_umi_mapping_from_pair_iter(pairs)
+}
+
+/// Builds a graph and its UMI mapping from an in-memory list of UMI pairs.
+///
+/// Each pair is one undirected edge, and repeated pairs add up to a higher edge weight, as with
+/// [`create_graph_and_umi_mapping_from_parquet_file`]. Node indices depend only on the set of
+/// edges, not on the order of the pairs or on which UMI of a pair comes first, so the same edges
+/// always give the same graph and mapping.
+///
+/// Peak memory is higher than with the Parquet-based constructor, since `umi_pairs` is still held
+/// while the graph's edge buffer is built. Prefer the Parquet-based one for full-size edge lists.
+pub fn create_graph_and_umi_mapping_from_umi_pairs<T>(
+    mut umi_pairs: Vec<UMIPair>,
+) -> (UmiToNodeIndexMapping, Graph<T>)
+where
+    T: EdgeWeight,
+{
+    // Node indices are assigned in order of first appearance, so canonicalize the orientation
+    // and sort the pairs to make the indexing independent of the input order.
+    umi_pairs
+        .par_iter_mut()
+        .for_each(|pair| *pair = (pair.0.min(pair.1), pair.0.max(pair.1)));
+    umi_pairs.par_sort_unstable();
+    checkpoint();
+
+    create_graph_and_umi_mapping_from_pair_iter(umi_pairs.into_iter())
 }
 
 #[cfg(test)]
@@ -597,5 +634,46 @@ mod tests {
             &partitioning,
             &umi_mapping,
         );
+    }
+
+    #[test]
+    fn test_create_graph_from_umi_pairs_ignores_order_and_orientation() {
+        let pairs = vec![(30, 10), (10, 20), (10, 30), (20, 40)];
+        let shuffled = vec![(40, 20), (10, 30), (20, 10), (10, 30)];
+
+        let (mapping, graph) = create_graph_and_umi_mapping_from_umi_pairs::<usize>(pairs);
+        let (other_mapping, other_graph) =
+            create_graph_and_umi_mapping_from_umi_pairs::<usize>(shuffled);
+
+        let umis = |m: &UmiToNodeIndexMapping| {
+            (0..m.get_num_of_nodes())
+                .map(|i| m.map_node_index_to_umi(i))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(umis(&mapping), vec![10, 20, 30, 40]);
+        assert_eq!(umis(&mapping), umis(&other_mapping));
+        assert_eq!(graph.get_total_edge_weight(), 4);
+        for (a, b) in [(10, 30), (10, 20), (20, 40)] {
+            let (a, b) = (
+                mapping.map_umi_to_node_index(a),
+                mapping.map_umi_to_node_index(b),
+            );
+            assert_eq!(
+                graph.get_edge_weight(a, b),
+                other_graph.get_edge_weight(a, b)
+            );
+        }
+        let (n10, n30) = (
+            mapping.map_umi_to_node_index(10),
+            mapping.map_umi_to_node_index(30),
+        );
+        assert_eq!(graph.get_edge_weight(n10, n30), Some(2));
+    }
+
+    #[test]
+    fn test_create_graph_from_umi_pairs_empty() {
+        let (mapping, graph) = create_graph_and_umi_mapping_from_umi_pairs::<usize>(Vec::new());
+        assert_eq!(mapping.get_num_of_nodes(), 0);
+        assert_eq!(graph.get_num_nodes(), 0);
     }
 }
